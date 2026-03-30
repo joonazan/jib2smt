@@ -6,6 +6,7 @@ use isla_lib::{
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::io::{self, BufRead};
 
 mod arm;
 mod builtins;
@@ -18,8 +19,8 @@ use val::{
 fn main() {
     let args: Vec<String> = env::args().collect();
     assert!(
-        args.len() >= 4,
-        "Usage: jib2smt <ir-file> <config.toml> <instruction-spec>"
+        args.len() >= 3,
+        "Usage: jib2smt <ir-file> <config.toml> < encodings"
     );
 
     eprintln!("Loading IR...");
@@ -138,26 +139,33 @@ fn main() {
     eprintln!("Initializing ARM registers...");
     arm::init_registers(&mut globals, &symtab, &ctx);
 
-    let spec = &args[3];
-    let (instr_name, enc_str) = spec
-        .split_once('\t')
-        .expect("expected tab-separated instruction name and encoding");
-    let opcode = parse_encoding(enc_str);
-    eprintln!("Instruction: {}, opcode: {:?}", instr_name, opcode);
-
     let execute_fn = symtab.lookup(&zencode::encode(arm::execute_fn()));
-    let (params, decode_body) = ctx.functions.get(&execute_fn).unwrap();
-    let decode_args = arm::execute_args(opcode);
-    let mut locals = Env::new();
-    for (param, val) in params.iter().zip(decode_args) {
-        locals.insert(*param, val);
+
+    for line in io::stdin().lock().lines() {
+        let line = line.expect("failed to read stdin");
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (instr_name, enc_str) = line
+            .split_once('\t')
+            .expect("expected tab-separated instruction name and encoding");
+        let opcode = parse_encoding(enc_str);
+        eprintln!("Instruction: {}, opcode: {:?}", instr_name, opcode);
+
+        let (params, decode_body) = ctx.functions.get(&execute_fn).unwrap();
+        let decode_args = arm::execute_args(opcode);
+        let mut locals = Env::new();
+        for (param, val) in params.iter().zip(decode_args) {
+            locals.insert(*param, val);
+        }
+        let tree = execute(decode_body, 0, locals, globals.clone(), Vec::new(), &ctx);
+
+        let n_leaves = count_leaves(&tree);
+        eprintln!("{} execution path(s)", n_leaves);
+
+        print_tree(&tree, &ctx);
     }
-    let tree = execute(decode_body, 0, locals, globals, Vec::new(), &ctx);
-
-    let n_leaves = count_leaves(&tree);
-    eprintln!("{} execution path(s)", n_leaves);
-
-    print_tree(&tree, &ctx);
 }
 
 /// Output map: only the register values we care about.
