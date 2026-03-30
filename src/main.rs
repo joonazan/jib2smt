@@ -414,7 +414,7 @@ fn run_concrete<'ir>(
                     return globals;
                 }
             }
-            _ => pc += 1,
+            instr => panic!("unhandled instruction: {:?}", instr),
         }
     }
 }
@@ -449,12 +449,12 @@ fn try_builtin(fn_name: Name, arg_vals: &[Val], env: &mut Env, ctx: &Ctx) -> Opt
             let n = arg_vals[0]
                 .as_int()
                 .map(|n| n.to_u32_wrapping())
-                .unwrap_or(0);
+                .expect("symbolic register index in read");
             let width = match fam.width {
                 RegWidth::Dynamic => arg_vals[1]
                     .as_int()
                     .map(|n| n.to_u32_wrapping())
-                    .unwrap_or(64),
+                    .expect("symbolic register width in read"),
                 RegWidth::Fixed(w) => w,
             };
             Val::SymBv(BvExpr::Var(format!("{}{}", fam.prefix, n), width))
@@ -470,7 +470,7 @@ fn try_builtin(fn_name: Name, arg_vals: &[Val], env: &mut Env, ctx: &Ctx) -> Opt
             let n = arg_vals[0]
                 .as_int()
                 .map(|n| n.to_u32_wrapping() as usize)
-                .unwrap_or(0);
+                .expect("symbolic register index in write");
             let val_idx = match fam.width {
                 RegWidth::Dynamic => 2,
                 RegWidth::Fixed(_) => 1,
@@ -595,7 +595,7 @@ fn execute<'ir>(
                     return ExecTree::Leaf(extract_outputs(&globals, ctx));
                 }
             }
-            _ => pc += 1,
+            instr => panic!("unhandled instruction: {:?}", instr),
         }
     }
 }
@@ -695,7 +695,10 @@ fn eval_exp(exp: &Exp<Name>, locals: &Env, globals: &Env, ctx: &Ctx) -> Val {
                 .collect();
             eval_op(*op, vals)
         }
-        Exp::Undefined(_) => Val::Bits(Bv::zeros(64)),
+        Exp::Undefined(ty) => panic!(
+            "hit Exp::Undefined({:?}): the spec says this value is unspecified",
+            ty
+        ),
     }
 }
 
@@ -879,7 +882,10 @@ fn eval_op(op: Op, mut args: Vec<Val>) -> Val {
             } else {
                 Val::Int(BigInt::new())
             };
-            let s = start.as_int().map(|n| n.to_u32_wrapping()).unwrap_or(0);
+            let s = start
+                .as_int()
+                .map(|n| n.to_u32_wrapping())
+                .expect("symbolic slice start");
             match bv {
                 Val::Bits(b) => Val::Bits(b.slice(s, width)),
                 Val::SymBv(e) => sym_bv(BvExpr::extract(s + width - 1, s, e)),
