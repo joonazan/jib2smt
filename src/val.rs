@@ -335,6 +335,8 @@ pub enum BvExpr {
     Lit(Bv),
     /// Bit extraction, hi and lo inclusive.
     Extract(u32, u32, Box<BvExpr>),
+    /// MSB-first concatenation of two or more parts.
+    Concat(Vec<BvExpr>),
     Op(BvOp, Vec<BvExpr>),
     /// Condition is a width-1 bitvector.
     Ite(Box<BvExpr>, Box<BvExpr>, Box<BvExpr>),
@@ -352,7 +354,7 @@ impl BvExpr {
             BvExpr::Var(_, w) => *w,
             BvExpr::Lit(b) => b.width(),
             BvExpr::Extract(hi, lo, _) => hi - lo + 1,
-            BvExpr::Op(BvOp::Concat, args) => args.iter().map(|a| a.width()).sum(),
+            BvExpr::Concat(parts) => parts.iter().map(|a| a.width()).sum(),
             BvExpr::Op(_, args) => args[0].width(),
             BvExpr::Ite(_, t, _) => t.width(),
             BvExpr::Int2Bv(w, _) => *w,
@@ -361,7 +363,60 @@ impl BvExpr {
     }
 
     pub fn extract(hi: u32, lo: u32, inner: BvExpr) -> BvExpr {
-        BvExpr::Extract(hi, lo, Box::new(inner))
+        match inner {
+            BvExpr::Lit(bv) => BvExpr::Lit(bv.slice(lo, hi - lo + 1)),
+            BvExpr::Concat(ref parts) => {
+                // Parts are ordered MSB-first. Walk them to find which overlap [hi:lo].
+                let mut pos: u32 = parts.iter().map(|p| p.width()).sum();
+                let mut overlapping: Vec<BvExpr> = Vec::new();
+                for part in parts {
+                    let part_hi = pos - 1;
+                    let part_lo = pos - part.width();
+                    pos = part_lo;
+                    if part_hi < lo || part_lo > hi {
+                        continue;
+                    }
+                    let extract_hi = part.width() - 1 - (if part_hi > hi { part_hi - hi } else { 0 });
+                    let extract_lo = if lo > part_lo { lo - part_lo } else { 0 };
+                    if extract_lo == 0 && extract_hi == part.width() - 1 {
+                        overlapping.push(part.clone());
+                    } else {
+                        overlapping.push(BvExpr::extract(extract_hi, extract_lo, part.clone()));
+                    }
+                }
+                BvExpr::concat(overlapping)
+            }
+            inner => BvExpr::Extract(hi, lo, Box::new(inner)),
+        }
+    }
+
+    /// Smart constructor: flattens nested Concats and merges adjacent Lits.
+    pub fn concat(parts: Vec<BvExpr>) -> BvExpr {
+        let mut out: Vec<BvExpr> = Vec::new();
+        for part in parts {
+            // Flatten nested Concat
+            let flat: Vec<BvExpr> = match part {
+                BvExpr::Concat(inner) => inner,
+                other => vec![other],
+            };
+            for p in flat {
+                // Merge with previous Lit if possible
+                if let BvExpr::Lit(bv) = p {
+                    if let Some(BvExpr::Lit(prev)) = out.last_mut() {
+                        *prev = prev.append(&bv);
+                    } else {
+                        out.push(BvExpr::Lit(bv));
+                    }
+                } else {
+                    out.push(p);
+                }
+            }
+        }
+        match out.len() {
+            0 => panic!("concat with no parts"),
+            1 => out.remove(0),
+            _ => BvExpr::Concat(out),
+        }
     }
 
     pub fn op(op: BvOp, args: Vec<BvExpr>) -> BvExpr {
@@ -393,7 +448,6 @@ pub enum BvOp {
     Xor,
     Add,
     Sub,
-    Concat,
 }
 
 #[derive(Clone, Debug, PartialEq)]

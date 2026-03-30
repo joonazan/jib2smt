@@ -25,10 +25,10 @@ pub fn execute_fn() -> &'static str {
     "__DecodeA64"
 }
 
-pub fn execute_args(opcode: u64) -> Vec<Val> {
+pub fn execute_args(opcode: Val) -> Vec<Val> {
     vec![
         Val::Bits(Bv::from_u64(0x400000, 64)), // PC
-        Val::Bits(Bv::from_u64(opcode, 32)),
+        opcode,
     ]
 }
 

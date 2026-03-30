@@ -211,7 +211,13 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
             Val::SymBv(e) => Some(sym_bv(BvExpr::op(BvOp::Not, vec![e]))),
             _ => None,
         },
-        "append" | "append_64" => binop_bits_or_sym(args, |a, b| a.append(b), BvOp::Concat),
+        "append" | "append_64" => {
+            let (a, b) = arg2!();
+            match (a, b) {
+                (Val::Bits(x), Val::Bits(y)) => Some(Val::Bits(x.append(&y))),
+                (a, b) => Some(sym_bv(BvExpr::concat(vec![to_bv(a).unwrap(), to_bv(b).unwrap()]))),
+            }
+        }
 
         "sail_unsigned" => {
             let a = arg1!();
@@ -238,7 +244,7 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
                     let old = e.width();
                     if new_len > old {
                         let zeros = BvExpr::Lit(Bv::zeros(new_len - old));
-                        Some(sym_bv(BvExpr::op(BvOp::Concat, vec![zeros, e])))
+                        Some(sym_bv(BvExpr::concat(vec![zeros, e])))
                     } else {
                         Some(sym_bv(e))
                     }
@@ -355,14 +361,14 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
                         val_expr
                     } else if lo == 0 {
                         let high = BvExpr::extract(w - 1, hi + 1, base_expr);
-                        BvExpr::op(BvOp::Concat, vec![high, val_expr])
+                        BvExpr::concat(vec![high, val_expr])
                     } else if hi == w - 1 {
                         let low = BvExpr::extract(lo - 1, 0, base_expr);
-                        BvExpr::op(BvOp::Concat, vec![val_expr, low])
+                        BvExpr::concat(vec![val_expr, low])
                     } else {
                         let high = BvExpr::extract(w - 1, hi + 1, base_expr.clone());
                         let low = BvExpr::extract(lo - 1, 0, base_expr);
-                        BvExpr::op(BvOp::Concat, vec![high, val_expr, low])
+                        BvExpr::concat(vec![high, val_expr, low])
                     };
                     Some(sym_bv(result))
                 }
@@ -464,14 +470,14 @@ pub fn eval_internal(fn_name: isla_lib::ir::Name, mut args: Vec<Val>) -> Option<
                     bit_bv
                 } else if idx == 0 {
                     let hi = BvExpr::extract(w - 1, 1, bv_expr);
-                    BvExpr::op(BvOp::Concat, vec![hi, bit_bv])
+                    BvExpr::concat(vec![hi, bit_bv])
                 } else if idx == w - 1 {
                     let lo = BvExpr::extract(idx - 1, 0, bv_expr);
-                    BvExpr::op(BvOp::Concat, vec![bit_bv, lo])
+                    BvExpr::concat(vec![bit_bv, lo])
                 } else {
                     let hi = BvExpr::extract(w - 1, idx + 1, bv_expr.clone());
                     let lo = BvExpr::extract(idx - 1, 0, bv_expr);
-                    BvExpr::op(BvOp::Concat, vec![hi, bit_bv, lo])
+                    BvExpr::concat(vec![hi, bit_bv, lo])
                 };
                 Some(sym_bv(result))
             }

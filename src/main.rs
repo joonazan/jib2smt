@@ -143,7 +143,7 @@ fn main() {
         .split_once('\t')
         .expect("expected tab-separated instruction name and encoding");
     let opcode = parse_encoding(enc_str);
-    eprintln!("Instruction: {}, opcode: 0x{:08X}", instr_name, opcode);
+    eprintln!("Instruction: {}, opcode: {:?}", instr_name, opcode);
 
     let execute_fn = symtab.lookup(&zencode::encode(arm::execute_fn()));
     let (params, decode_body) = ctx.functions.get(&execute_fn).unwrap();
@@ -291,51 +291,41 @@ fn toml_to_val(val: &toml::Value) -> Val {
     }
 }
 
-/// Parse "1 1 0 0 1 1 1 0 1 0 0 Rm:5 imm6:6 Rn:5 Rd:5" into a concrete 32-bit opcode.
-/// Register fields get distinct indices (0, 1, 2, ...); immediates get 0.
-fn parse_encoding(enc: &str) -> u64 {
-    let tokens: Vec<&str> = enc.split_whitespace().collect();
-    let total: u32 = tokens
-        .iter()
-        .map(|t| {
-            if *t == "0" || *t == "1" {
-                1
-            } else {
-                t.find(':')
-                    .map(|c| t[c + 1..].parse().unwrap_or(0))
-                    .unwrap_or(0)
-            }
-        })
-        .sum();
-
-    let mut opcode = 0u64;
-    let mut pos = total;
+/// Parse "1 1 0 0 1 1 1 0 1 0 0 Rm:5 imm6:6 Rn:5 Rd:5" into an opcode Val.
+/// Register fields (R-prefix) get distinct concrete indices (0, 1, 2, ...).
+/// Immediate fields (imm/simm prefix) and anonymous fields (_) get concrete 0.
+/// All other named fields (Q, size, sz, opc, ...) become symbolic BvExpr::Var.
+/// The result is Val::Bits if fully concrete, Val::SymBv if any symbolic field is present.
+fn parse_encoding(enc: &str) -> Val {
+    let mut parts: Vec<BvExpr> = Vec::new();
     let mut reg_map: HashMap<&str, u32> = HashMap::new();
     let mut next_reg = 0u32;
 
-    for t in &tokens {
-        if *t == "0" || *t == "1" {
-            pos -= 1;
-            if *t == "1" {
-                opcode |= 1 << pos;
-            }
+    for t in enc.split_whitespace() {
+        if t == "0" {
+            parts.push(BvExpr::Lit(Bv::zeros(1)));
+        } else if t == "1" {
+            parts.push(BvExpr::Lit(Bv::from_u64(1, 1)));
         } else if let Some(c) = t.find(':') {
             let name = &t[..c];
             let w: u32 = t[c + 1..].parse().unwrap_or(1);
-            pos -= w;
-            let val = if name.starts_with('R') || name == "Rd" || name == "Rn" || name == "Rm" {
-                *reg_map.entry(name).or_insert_with(|| {
+            if name.starts_with('R') {
+                let val = *reg_map.entry(name).or_insert_with(|| {
                     let r = next_reg;
                     next_reg += 1;
                     r
-                })
+                });
+                parts.push(BvExpr::Lit(Bv::from_u64(val as u64 & ((1u64 << w) - 1), w)));
+            } else if name.starts_with("imm") || name.starts_with("simm") || name.starts_with('_') {
+                parts.push(BvExpr::Lit(Bv::zeros(w)));
             } else {
-                0
-            };
-            opcode |= (val as u64 & ((1u64 << w) - 1)) << pos;
+                parts.push(BvExpr::Var(name.to_string(), w));
+            }
         }
     }
-    opcode
+
+    assert!(!parts.is_empty(), "empty encoding");
+    sym_bv(BvExpr::concat(parts))
 }
 
 #[derive(Clone)]
@@ -904,7 +894,7 @@ fn eval_op(op: Op, mut args: Vec<Val>) -> Val {
                     let old = e.width();
                     if width > old {
                         let zeros = BvExpr::Lit(Bv::zeros(width - old));
-                        sym_bv(BvExpr::op(BvOp::Concat, vec![zeros, e]))
+                        sym_bv(BvExpr::concat(vec![zeros, e]))
                     } else {
                         sym_bv(e)
                     }
@@ -932,7 +922,7 @@ fn eval_op(op: Op, mut args: Vec<Val>) -> Val {
             let (a, b) = arg2!();
             match (a, b) {
                 (Val::Bits(x), Val::Bits(y)) => Val::Bits(x.append(&y)),
-                (a, b) => sym_bv_binop(BvOp::Concat, a, b),
+                (a, b) => sym_bv(BvExpr::concat(vec![to_bv(a).unwrap(), to_bv(b).unwrap()])),
             }
         }
         Op::Bvaccess => {
