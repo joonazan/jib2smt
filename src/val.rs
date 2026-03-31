@@ -3,6 +3,7 @@ use std::fmt;
 
 use isla_lib::ir::Name;
 pub use rug::Integer as BigInt;
+pub use rug::Rational;
 use rug::Integer;
 
 /// Concrete bitvector with arbitrary width.
@@ -269,8 +270,11 @@ pub enum Val {
     Struct(HashMap<Name, Val>),
     Ctor(Name, Box<Val>),
     Vec(Vec<Val>),
+    List(Vec<Val>),
+    Real(Rational),
     SymBv(BvExpr),
     SymInt(IntExpr),
+    SymReal(RealExpr),
 }
 
 /// Wrap a BvExpr as a Val, collapsing Lit back to concrete.
@@ -333,9 +337,9 @@ pub enum BvExpr {
     /// Named symbolic variable with a fixed width.
     Var(String, u32),
     Lit(Bv),
-    /// Bit extraction, hi and lo inclusive.
-    Extract(u32, u32, Box<BvExpr>),
-    /// MSB-first concatenation of two or more parts.
+    /// Bit extraction, range is lo..hi (hi exclusive).
+    Extract(std::ops::Range<u32>, Box<BvExpr>),
+    /// LSB-first concatenation: parts[0] is the lowest bits.
     Concat(Vec<BvExpr>),
     Op(BvOp, Vec<BvExpr>),
     /// Condition is a width-1 bitvector.
@@ -346,6 +350,8 @@ pub enum BvExpr {
     Cmp(CmpOp, Box<BvExpr>, Box<BvExpr>),
     /// Integer comparison, produces width 1.
     IntCmp(CmpOp, Box<IntExpr>, Box<IntExpr>),
+    /// Real comparison, produces width 1.
+    RealCmp(CmpOp, Box<RealExpr>, Box<RealExpr>),
 }
 
 impl BvExpr {
@@ -353,40 +359,45 @@ impl BvExpr {
         match self {
             BvExpr::Var(_, w) => *w,
             BvExpr::Lit(b) => b.width(),
-            BvExpr::Extract(hi, lo, _) => hi - lo + 1,
+            BvExpr::Extract(range, _) => range.len() as u32,
             BvExpr::Concat(parts) => parts.iter().map(|a| a.width()).sum(),
             BvExpr::Op(_, args) => args[0].width(),
             BvExpr::Ite(_, t, _) => t.width(),
             BvExpr::Int2Bv(w, _) => *w,
-            BvExpr::Cmp(_, _, _) | BvExpr::IntCmp(_, _, _) => 1,
+            BvExpr::Cmp(_, _, _) | BvExpr::IntCmp(_, _, _) | BvExpr::RealCmp(_, _, _) => 1,
         }
     }
 
-    pub fn extract(hi: u32, lo: u32, inner: BvExpr) -> BvExpr {
+    pub fn extract(range: std::ops::Range<u32>, inner: BvExpr) -> BvExpr {
+        let lo = range.start;
+        let hi = range.end; // exclusive
         match inner {
-            BvExpr::Lit(bv) => BvExpr::Lit(bv.slice(lo, hi - lo + 1)),
+            BvExpr::Lit(bv) => BvExpr::Lit(bv.slice(lo, hi - lo)),
             BvExpr::Concat(ref parts) => {
-                // Parts are ordered MSB-first. Walk them to find which overlap [hi:lo].
-                let mut pos: u32 = parts.iter().map(|p| p.width()).sum();
+                // Parts are LSB-first: parts[0] starts at bit 0.
+                let mut pos: u32 = 0;
                 let mut overlapping: Vec<BvExpr> = Vec::new();
                 for part in parts {
-                    let part_hi = pos - 1;
-                    let part_lo = pos - part.width();
-                    pos = part_lo;
-                    if part_hi < lo || part_lo > hi {
+                    let part_lo = pos;
+                    let part_hi = pos + part.width(); // exclusive
+                    pos = part_hi;
+                    if part_lo >= hi || part_hi <= lo {
                         continue;
                     }
-                    let extract_hi = part.width() - 1 - (if part_hi > hi { part_hi - hi } else { 0 });
-                    let extract_lo = if lo > part_lo { lo - part_lo } else { 0 };
-                    if extract_lo == 0 && extract_hi == part.width() - 1 {
+                    let extract_lo = lo.saturating_sub(part_lo);
+                    let extract_hi = if hi < part_hi { hi - part_lo } else { part.width() };
+                    if extract_lo == 0 && extract_hi == part.width() {
                         overlapping.push(part.clone());
                     } else {
-                        overlapping.push(BvExpr::extract(extract_hi, extract_lo, part.clone()));
+                        overlapping.push(BvExpr::extract(extract_lo..extract_hi, part.clone()));
                     }
                 }
                 BvExpr::concat(overlapping)
             }
-            inner => BvExpr::Extract(hi, lo, Box::new(inner)),
+            BvExpr::Extract(inner_range, e) => {
+                BvExpr::extract(inner_range.start + lo..inner_range.start + hi, *e)
+            }
+            inner => BvExpr::Extract(lo..hi, Box::new(inner)),
         }
     }
 
@@ -403,7 +414,7 @@ impl BvExpr {
                 // Merge with previous Lit if possible
                 if let BvExpr::Lit(bv) = p {
                     if let Some(BvExpr::Lit(prev)) = out.last_mut() {
-                        *prev = prev.append(&bv);
+                        *prev = bv.append(prev);
                     } else {
                         out.push(BvExpr::Lit(bv));
                     }
@@ -420,6 +431,27 @@ impl BvExpr {
     }
 
     pub fn op(op: BvOp, args: Vec<BvExpr>) -> BvExpr {
+        // Fold Not(Lit) and binop(Lit, Lit) concretely
+        if args.len() == 1 {
+            if let BvExpr::Lit(x) = &args[0] {
+                return match op {
+                    BvOp::Not => BvExpr::Lit(x.not()),
+                    _ => BvExpr::Op(op, args),
+                };
+            }
+        }
+        if args.len() == 2 {
+            if let (BvExpr::Lit(x), BvExpr::Lit(y)) = (&args[0], &args[1]) {
+                return BvExpr::Lit(match op {
+                    BvOp::And => x.and(y),
+                    BvOp::Or => x.or(y),
+                    BvOp::Xor => x.xor(y),
+                    BvOp::Add => x.add(y),
+                    BvOp::Sub => x.sub(y),
+                    _ => return BvExpr::Op(op, args),
+                });
+            }
+        }
         BvExpr::Op(op, args)
     }
 
@@ -428,11 +460,47 @@ impl BvExpr {
     }
 
     pub fn cmp(op: CmpOp, a: BvExpr, b: BvExpr) -> BvExpr {
+        if let (BvExpr::Lit(x), BvExpr::Lit(y)) = (&a, &b) {
+            let result = match op {
+                CmpOp::Eq => x == y,
+                CmpOp::Neq => x != y,
+                _ => return BvExpr::Cmp(op, Box::new(a), Box::new(b)),
+            };
+            return BvExpr::Lit(Bv::from_bool(result));
+        }
         BvExpr::Cmp(op, Box::new(a), Box::new(b))
     }
 
     pub fn int_cmp(op: CmpOp, a: IntExpr, b: IntExpr) -> BvExpr {
+        if let (IntExpr::Lit(x), IntExpr::Lit(y)) = (&a, &b) {
+            let result = match op {
+                CmpOp::Eq => x == y,
+                CmpOp::Neq => x != y,
+                CmpOp::IntLt => x < y,
+                CmpOp::IntGt => x > y,
+                CmpOp::IntLteq => x <= y,
+                CmpOp::IntGteq => x >= y,
+                _ => return BvExpr::IntCmp(op, Box::new(a), Box::new(b)),
+            };
+            return BvExpr::Lit(Bv::from_bool(result));
+        }
         BvExpr::IntCmp(op, Box::new(a), Box::new(b))
+    }
+
+    pub fn real_cmp(op: CmpOp, a: RealExpr, b: RealExpr) -> BvExpr {
+        if let (RealExpr::Lit(x), RealExpr::Lit(y)) = (&a, &b) {
+            let result = match op {
+                CmpOp::Eq => x == y,
+                CmpOp::Neq => x != y,
+                CmpOp::IntLt => x < y,
+                CmpOp::IntGt => x > y,
+                CmpOp::IntLteq => x <= y,
+                CmpOp::IntGteq => x >= y,
+                _ => return BvExpr::RealCmp(op, Box::new(a), Box::new(b)),
+            };
+            return BvExpr::Lit(Bv::from_bool(result));
+        }
+        BvExpr::RealCmp(op, Box::new(a), Box::new(b))
     }
 
     pub fn int2bv(width: u32, e: IntExpr) -> BvExpr {
@@ -448,6 +516,9 @@ pub enum BvOp {
     Xor,
     Add,
     Sub,
+    Lshr,
+    Ashr,
+    Shl,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -464,6 +535,23 @@ pub enum CmpOp {
     IntGteq,
 }
 
+#[derive(Clone, Debug)]
+pub enum IntUnop {
+    Neg,
+    Abs,
+}
+
+#[derive(Clone, Debug)]
+pub enum IntBinop {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Shl,
+    Shr,
+}
+
 /// Arbitrary-precision integer expressions, matching Sail's integer type.
 #[derive(Clone, Debug)]
 pub enum IntExpr {
@@ -472,13 +560,10 @@ pub enum IntExpr {
     Bv2Nat(Box<BvExpr>),
     /// Signed bitvector to integer (`bv2int` in SMT-LIB).
     Bv2Int(Box<BvExpr>),
-    Add(Box<IntExpr>, Box<IntExpr>),
-    Sub(Box<IntExpr>, Box<IntExpr>),
-    Mul(Box<IntExpr>, Box<IntExpr>),
-    Neg(Box<IntExpr>),
-    Shl(Box<IntExpr>, Box<IntExpr>),
-    Shr(Box<IntExpr>, Box<IntExpr>),
-    Div(Box<IntExpr>, Box<IntExpr>),
+    Unop(IntUnop, Box<IntExpr>),
+    Binop(IntBinop, Box<IntExpr>, Box<IntExpr>),
+    Floor(Box<RealExpr>),
+    Ceil(Box<RealExpr>),
 }
 
 impl IntExpr {
@@ -494,41 +579,73 @@ impl IntExpr {
 impl std::ops::Add for IntExpr {
     type Output = IntExpr;
     fn add(self, rhs: IntExpr) -> IntExpr {
-        IntExpr::Add(Box::new(self), Box::new(rhs))
+        IntExpr::Binop(IntBinop::Add, Box::new(self), Box::new(rhs))
     }
 }
 
 impl std::ops::Sub for IntExpr {
     type Output = IntExpr;
     fn sub(self, rhs: IntExpr) -> IntExpr {
-        IntExpr::Sub(Box::new(self), Box::new(rhs))
+        IntExpr::Binop(IntBinop::Sub, Box::new(self), Box::new(rhs))
     }
 }
 
 impl std::ops::Mul for IntExpr {
     type Output = IntExpr;
     fn mul(self, rhs: IntExpr) -> IntExpr {
-        IntExpr::Mul(Box::new(self), Box::new(rhs))
+        IntExpr::Binop(IntBinop::Mul, Box::new(self), Box::new(rhs))
     }
 }
 
 impl std::ops::Neg for IntExpr {
     type Output = IntExpr;
     fn neg(self) -> IntExpr {
-        IntExpr::Neg(Box::new(self))
+        IntExpr::Unop(IntUnop::Neg, Box::new(self))
     }
 }
 
 impl std::ops::Shl for IntExpr {
     type Output = IntExpr;
     fn shl(self, rhs: IntExpr) -> IntExpr {
-        IntExpr::Shl(Box::new(self), Box::new(rhs))
+        IntExpr::Binop(IntBinop::Shl, Box::new(self), Box::new(rhs))
     }
 }
 
 impl std::ops::Shr for IntExpr {
     type Output = IntExpr;
     fn shr(self, rhs: IntExpr) -> IntExpr {
-        IntExpr::Shr(Box::new(self), Box::new(rhs))
+        IntExpr::Binop(IntBinop::Shr, Box::new(self), Box::new(rhs))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum RealUnop { Neg, Abs, Sqrt }
+
+#[derive(Clone, Debug)]
+pub enum RealBinop { Add, Sub, Mul, Div }
+
+#[derive(Clone, Debug)]
+pub enum RealExpr {
+    Lit(Rational),
+    FromInt(Box<IntExpr>),
+    Unop(RealUnop, Box<RealExpr>),
+    Binop(RealBinop, Box<RealExpr>, Box<RealExpr>),
+    Pow(Box<RealExpr>, Box<IntExpr>),
+}
+
+pub fn sym_real(e: RealExpr) -> Val {
+    match e {
+        RealExpr::Lit(r) => Val::Real(r),
+        e => Val::SymReal(e),
+    }
+}
+
+pub fn to_real_expr(v: Val) -> Option<RealExpr> {
+    match v {
+        Val::Real(r) => Some(RealExpr::Lit(r)),
+        Val::SymReal(e) => Some(e),
+        Val::Int(n) => Some(RealExpr::FromInt(Box::new(IntExpr::Lit(n)))),
+        Val::SymInt(e) => Some(RealExpr::FromInt(Box::new(e))),
+        _ => None,
     }
 }

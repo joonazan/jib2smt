@@ -14,7 +14,10 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
             let (a, b) = arg2!();
             match (a, b) {
                 (Val::Bits(x), Val::Bits(y)) if x.width() == 1 && y.width() == 1 => Some(bool_val(x == y)),
-                _ => None,
+                (a, b) => match (to_bv(a), to_bv(b)) {
+                    (Some(ea), Some(eb)) => Some(sym_bv(BvExpr::cmp(CmpOp::Eq, ea, eb))),
+                    _ => None,
+                },
             }
         }
         "not" => {
@@ -94,15 +97,20 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
                 _ => {
                     let ea = to_int_expr(a).unwrap();
                     let eb = to_int_expr(b).unwrap();
-                    Some(sym_int(IntExpr::Div(Box::new(ea), Box::new(eb))))
+                    Some(sym_int(IntExpr::Binop(IntBinop::Div, Box::new(ea), Box::new(eb))))
                 }
             }
         }
         "tmod_int" | "emod_int" => {
             let (a, b) = arg2!();
-            let d = as_int(&b)?;
-            if *d == 0 { return None; }
-            Some(int_val(BigInt::from(as_int(&a)? % d)))
+            match (as_int(&a), as_int(&b)) {
+                (Some(x), Some(d)) if !d.is_zero() => Some(int_val(BigInt::from(x % d))),
+                _ => {
+                    let ea = to_int_expr(a).unwrap();
+                    let eb = to_int_expr(b).unwrap();
+                    Some(sym_int(IntExpr::Binop(IntBinop::Mod, Box::new(ea), Box::new(eb))))
+                }
+            }
         }
         "neg_int" => {
             let a = arg1!();
@@ -113,7 +121,11 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
             }
         }
         "abs_int" => {
-            Some(int_val(as_int(&arg1!())?.clone().abs()))
+            let v = arg1!();
+            match as_int(&v) {
+                Some(n) => Some(int_val(n.clone().abs())),
+                None => Some(sym_int(IntExpr::Unop(IntUnop::Abs, Box::new(to_int_expr(v).unwrap())))),
+            }
         }
         "pow2" => {
             let n: u32 = as_int(&arg1!())?.try_into().ok()?;
@@ -224,6 +236,53 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
             }
         }
 
+        "shiftr" => {
+            let (bits, shift) = arg2!();
+            match (bits, shift) {
+                (Val::Bits(bv), Val::Int(n)) => Some(Val::Bits(bv.shift_right(n.to_u32().unwrap()))),
+                (bits, shift) => {
+                    let ebv = to_bv(bits).unwrap();
+                    let w = ebv.width();
+                    Some(sym_bv(BvExpr::op(BvOp::Lshr, vec![ebv, BvExpr::Int2Bv(w, Box::new(to_int_expr(shift).unwrap()))])))
+                }
+            }
+        }
+        "arith_shiftr" => {
+            let (bits, shift) = arg2!();
+            match (bits, shift) {
+                (Val::Bits(bv), Val::Int(n)) => Some(Val::Bits(bv.arith_shift_right(n.to_u32().unwrap()))),
+                (bits, shift) => {
+                    let ebv = to_bv(bits).unwrap();
+                    let w = ebv.width();
+                    Some(sym_bv(BvExpr::op(BvOp::Ashr, vec![ebv, BvExpr::Int2Bv(w, Box::new(to_int_expr(shift).unwrap()))])))
+                }
+            }
+        }
+        "shiftl" => {
+            let (bits, shift) = arg2!();
+            match (bits, shift) {
+                (Val::Bits(bv), Val::Int(n)) => Some(Val::Bits(bv.shift_left(n.to_u32().unwrap()))),
+                (bits, shift) => {
+                    let ebv = to_bv(bits).unwrap();
+                    let w = ebv.width();
+                    Some(sym_bv(BvExpr::op(BvOp::Shl, vec![ebv, BvExpr::Int2Bv(w, Box::new(to_int_expr(shift).unwrap()))])))
+                }
+            }
+        }
+        "add_bits_int" | "sub_bits_int" => {
+            let (bits, n) = arg2!();
+            let op = if name == "add_bits_int" { BvOp::Add } else { BvOp::Sub };
+            let ebv = to_bv(bits).unwrap();
+            let w = ebv.width();
+            let en = BvExpr::Int2Bv(w, Box::new(to_int_expr(n).unwrap()));
+            Some(sym_bv(BvExpr::op(op, vec![ebv, en])))
+        }
+        "undefined_vector" => {
+            let (len, init) = arg2!();
+            let n: usize = as_int(&len)?.try_into().unwrap();
+            Some(Val::Vec(vec![init; n]))
+        }
+        "monomorphize" => Some(arg1!()),
         "add_bits" => binop_bits_or_sym(args, Bv::add, BvOp::Add),
         "sub_bits" => binop_bits_or_sym(args, Bv::sub, BvOp::Sub),
         "and_bits" => binop_bits_or_sym(args, Bv::and, BvOp::And),
@@ -238,7 +297,7 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
             let (a, b) = arg2!();
             match (a, b) {
                 (Val::Bits(x), Val::Bits(y)) => Some(Val::Bits(x.append(&y))),
-                (a, b) => Some(sym_bv(BvExpr::concat(vec![to_bv(a).unwrap(), to_bv(b).unwrap()]))),
+                (a, b) => Some(sym_bv(BvExpr::concat(vec![to_bv(b).unwrap(), to_bv(a).unwrap()]))),
             }
         }
 
@@ -267,7 +326,7 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
                     let old = e.width();
                     if new_len > old {
                         let zeros = BvExpr::Lit(Bv::zeros(new_len - old));
-                        Some(sym_bv(BvExpr::concat(vec![zeros, e])))
+                        Some(sym_bv(BvExpr::concat(vec![e, zeros])))
                     } else {
                         Some(sym_bv(e))
                     }
@@ -287,6 +346,19 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
                     }
                     Some(Val::Bits(result))
                 }
+                Val::SymBv(e) => {
+                    let old_w = e.width();
+                    if new_len <= old_w {
+                        Some(sym_bv(BvExpr::extract(0..new_len, e)))
+                    } else {
+                        let ext = new_len - old_w;
+                        let sign_bit = BvExpr::Extract(old_w - 1..old_w, Box::new(e.clone()));
+                        let ones = BvExpr::Lit(Bv::from_u64(u64::MAX, ext));
+                        let zeros = BvExpr::Lit(Bv::zeros(ext));
+                        let fill = BvExpr::Ite(Box::new(sign_bit), Box::new(ones), Box::new(zeros));
+                        Some(sym_bv(BvExpr::concat(vec![e, fill])))
+                    }
+                }
                 _ => None,
             }
         }
@@ -295,7 +367,7 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
             let new_len: u32 = as_int(&b)?.try_into().unwrap();
             match a {
                 Val::Bits(bv) => Some(Val::Bits(bv.slice(0, new_len))),
-                Val::SymBv(e) => Some(sym_bv(BvExpr::extract(new_len - 1, 0, e))),
+                Val::SymBv(e) => Some(sym_bv(BvExpr::extract(0..new_len, e))),
                 _ => None,
             }
         }
@@ -309,7 +381,7 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
                 }
                 Val::SymBv(e) => {
                     let total = e.width();
-                    Some(sym_bv(BvExpr::extract(total - 1, total - new_len, e)))
+                    Some(sym_bv(BvExpr::extract(total - new_len..total, e)))
                 }
                 _ => None,
             }
@@ -324,11 +396,18 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
         }
         "replicate_bits" => {
             let (a, b) = arg2!();
-            let bv = a.as_bits()?;
             let count: usize = as_int(&b)?.try_into().unwrap();
-            let mut result = bv.clone();
-            for _ in 1..count { result = result.append(bv); }
-            Some(Val::Bits(result))
+            match a {
+                Val::Bits(bv) => {
+                    let mut result = bv.clone();
+                    for _ in 1..count { result = result.append(&bv); }
+                    Some(Val::Bits(result))
+                }
+                _ => {
+                    let e = to_bv(a).unwrap();
+                    Some(sym_bv(BvExpr::concat(vec![e; count])))
+                }
+            }
         }
 
         "slice" => {
@@ -337,7 +416,7 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
             let len: u32 = as_int(&args.remove(0))?.try_into().unwrap();
             match bv {
                 Val::Bits(b) => Some(Val::Bits(b.slice(start, len))),
-                Val::SymBv(e) => Some(sym_bv(BvExpr::extract(start + len - 1, start, e))),
+                Val::SymBv(e) => Some(sym_bv(BvExpr::extract(start..start + len, e))),
                 _ => None,
             }
         }
@@ -347,7 +426,7 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
             let lo: u32 = as_int(&args.remove(0))?.try_into().unwrap();
             match bv {
                 Val::Bits(b) => Some(Val::Bits(b.slice(lo, hi - lo + 1))),
-                Val::SymBv(e) => Some(sym_bv(BvExpr::extract(hi, lo, e))),
+                Val::SymBv(e) => Some(sym_bv(BvExpr::extract(lo..hi + 1, e))),
                 _ => None,
             }
         }
@@ -383,15 +462,15 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
                     let result = if lo == 0 && hi == w - 1 {
                         val_expr
                     } else if lo == 0 {
-                        let high = BvExpr::extract(w - 1, hi + 1, base_expr);
-                        BvExpr::concat(vec![high, val_expr])
+                        let high = BvExpr::extract(hi + 1..w, base_expr);
+                        BvExpr::concat(vec![val_expr, high])
                     } else if hi == w - 1 {
-                        let low = BvExpr::extract(lo - 1, 0, base_expr);
-                        BvExpr::concat(vec![val_expr, low])
+                        let low = BvExpr::extract(0..lo, base_expr);
+                        BvExpr::concat(vec![low, val_expr])
                     } else {
-                        let high = BvExpr::extract(w - 1, hi + 1, base_expr.clone());
-                        let low = BvExpr::extract(lo - 1, 0, base_expr);
-                        BvExpr::concat(vec![high, val_expr, low])
+                        let high = BvExpr::extract(hi + 1..w, base_expr.clone());
+                        let low = BvExpr::extract(0..lo, base_expr);
+                        BvExpr::concat(vec![low, val_expr, high])
                     };
                     Some(sym_bv(result))
                 }
@@ -403,41 +482,37 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
             match a {
                 Val::Bits(bv) => Some(Val::Bits(Bv::from_bool(bv.bit(idx)))),
                 Val::Vec(v) => Some(v[idx as usize].clone()),
-                Val::SymBv(e) => Some(sym_bv(BvExpr::extract(idx, idx, e))),
+                Val::SymBv(e) => Some(sym_bv(BvExpr::extract(idx..idx + 1, e))),
                 a => panic!("vector_access: unexpected args: {:?} {:?}", a, idx),
             }
         }
         "vector_update" => {
             let vec = args.remove(0);
-            let idx: usize = as_int(&args.remove(0))?.try_into().unwrap();
+            let idx: u32 = as_int(&args.remove(0))?.try_into().unwrap();
             let val = args.remove(0);
             match vec {
-                Val::Vec(mut v) => { v[idx] = val; Some(Val::Vec(v)) }
-                v => panic!("vector_update on non-Vec: {:?}", v),
+                Val::Vec(mut v) => { v[idx as usize] = val; Some(Val::Vec(v)) }
+                Val::Bits(_) | Val::SymBv(_) => {
+                    let ebv = to_bv(vec).unwrap();
+                    let eval = to_bv(val).expect("vector_update on bv with non-bv value");
+                    let w = ebv.width();
+                    let mut parts = vec![];
+                    if idx > 0 {
+                        parts.push(BvExpr::extract(0..idx, ebv.clone()));
+                    }
+                    parts.push(eval);
+                    if idx + 1 < w {
+                        parts.push(BvExpr::extract(idx + 1..w, ebv));
+                    }
+                    Some(sym_bv(BvExpr::concat(parts)))
+                }
+                v => panic!("vector_update on non-Vec/Bits: {:?}", v),
             }
         }
 
-        "shiftl" => {
-            let (a, b) = arg2!();
-            let bv = a.as_bits()?;
-            let n: u32 = as_int(&b)?.try_into().unwrap();
-            Some(Val::Bits(bv.shift_left(n)))
-        }
-        "shiftr" => {
-            let (a, b) = arg2!();
-            let bv = a.as_bits()?;
-            let n: u32 = as_int(&b)?.try_into().unwrap();
-            Some(Val::Bits(bv.shift_right(n)))
-        }
-        "arith_shiftr" => {
-            let (a, b) = arg2!();
-            let bv = a.as_bits()?;
-            let n: u32 = as_int(&b)?.try_into().unwrap();
-            Some(Val::Bits(bv.arith_shift_right(n)))
-        }
 
         "optimistic_assert" | "pessimistic_assert" | "assume" => Some(Val::Unit),
-        "print_endline" | "print" | "prerr" | "prerr_endline" | "print_string" | "prerr_string"
+        "sail_putchar" | "print_endline" | "print" | "prerr" | "prerr_endline" | "print_string" | "prerr_string"
         | "print_int" | "prerr_int" | "print_bits" | "prerr_bits" => Some(Val::Unit),
 
         "count_leading_zeros" => match arg1!() {
@@ -464,9 +539,201 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
         | "platform_read_mem_exclusive" | "platform_write_mem_exclusive"
         | "branch_announce" | "address_announce"
         | "read_register_from_vector" | "write_register_from_vector"
-        | "mark_register" | "mark_register_pair" => Some(Val::Unit),
+        | "mark_register" | "mark_register_pair"
+        | "sail_translation_start" | "sail_translation_end" | "sail_barrier" | "sail_cache_op"
+        | "sail_tlbi" | "sail_take_exception" | "sail_return_exception"
+        | "emulator_write_tag" => Some(Val::Unit),
+
+        "write_mem" | "write_mem_exclusive" => Some(Val::Bits(bv_true())),
+
+        "read_mem" | "read_mem_ifetch" => {
+            // args: (request, addr_size, addr, data_size_bytes)
+            let n_bytes: u32 = as_int(&args[3])?.try_into().unwrap();
+            Some(sym_bv(BvExpr::Var(format!("mem_{}", args[3].as_int().unwrap()), n_bytes * 8)))
+        }
+
+        "undefined_real" => Some(Val::Real(Rational::new())),
+        "%string->%real" => {
+            match arg1!() {
+                Val::String(s) => {
+                    let r: Rational = s.parse().unwrap_or_else(|_| panic!("%string->%real: can't parse {:?}", s));
+                    Some(Val::Real(r))
+                }
+                a => panic!("%string->%real on non-string: {:?}", a),
+            }
+        }
+        "to_real" => {
+            let v = arg1!();
+            match v {
+                Val::Int(n) => Some(Val::Real(Rational::from(n))),
+                Val::Bits(bv) => Some(Val::Real(Rational::from(bv.signed()))),
+                _ => Some(sym_real(RealExpr::FromInt(Box::new(to_int_expr(v).unwrap())))),
+            }
+        }
+        "eq_real" => { real_cmp(args, CmpOp::Eq) }
+        "lt_real" => { real_cmp(args, CmpOp::IntLt) }
+        "gt_real" => { real_cmp(args, CmpOp::IntGt) }
+        "gteq_real" => { real_cmp(args, CmpOp::IntGteq) }
+        "add_real" => { real_binop(args, |x, y| x + y, RealBinop::Add) }
+        "sub_real" => { real_binop(args, |x, y| x - y, RealBinop::Sub) }
+        "mult_real" => { real_binop(args, |x, y| x * y, RealBinop::Mul) }
+        "div_real" => { real_binop(args, |x, y| x / y, RealBinop::Div) }
+        "neg_real" => { real_unop(args, |x| -x, RealUnop::Neg) }
+        "abs_real" => { real_unop(args, |x| x.abs(), RealUnop::Abs) }
+        "sqrt_real" => { real_unop(args, |x| {
+            Rational::from_f64(x.to_f64().sqrt()).unwrap()
+        }, RealUnop::Sqrt) }
+        "real_power" => {
+            let (a, b) = arg2!();
+            match (a, b) {
+                (Val::Real(x), Val::Int(n)) => {
+                    let n: i32 = n.to_i32().unwrap();
+                    let result = if n >= 0 {
+                        let mut r = Rational::from(1);
+                        for _ in 0..n { r *= &x; }
+                        r
+                    } else {
+                        let mut r = Rational::from(1);
+                        for _ in 0..(-n) { r *= &x; }
+                        r.recip()
+                    };
+                    Some(Val::Real(result))
+                }
+                (a, b) => {
+                    let ea = to_real_expr(a).unwrap();
+                    let eb = to_int_expr(b).unwrap();
+                    Some(sym_real(RealExpr::Pow(Box::new(ea), Box::new(eb))))
+                }
+            }
+        }
+        "round_down" => {
+            match arg1!() {
+                Val::Real(x) => Some(int_val(x.floor().numer().clone())),
+                Val::SymReal(e) => Some(sym_int(IntExpr::Floor(Box::new(e)))),
+                a => panic!("round_down on non-real: {:?}", a),
+            }
+        }
+        "round_up" => {
+            match arg1!() {
+                Val::Real(x) => Some(int_val(x.ceil().numer().clone())),
+                Val::SymReal(e) => Some(sym_int(IntExpr::Ceil(Box::new(e)))),
+                a => panic!("round_up on non-real: {:?}", a),
+            }
+        }
+
+        "cons" => {
+            let (x, xs) = arg2!();
+            match xs {
+                Val::List(mut xs) => { xs.insert(0, x); Some(Val::List(xs)) }
+                Val::Unit => Some(Val::List(vec![x])),
+                _ => panic!("cons on non-list: {:?}", xs),
+            }
+        }
+
+        "eq_anything" | "neq_anything" => {
+            let (a, b) = arg2!();
+            let result = eq_anything(a, b);
+            if name == "neq_anything" {
+                Some(match result {
+                    Val::Bits(bv) => Val::Bits(bv.not()),
+                    Val::SymBv(e) => sym_bv(BvExpr::op(BvOp::Not, vec![e])),
+                    _ => unreachable!(),
+                })
+            } else {
+                Some(result)
+            }
+        }
+
+        "internal_pick" => {
+            // TODO: incorrectly picks the first element instead of branching execution for
+            // each option. Correct implementation requires builtins to be able to fork the
+            // ExecTree, which needs tail-recursive execute(). In the ARM IR, internal_pick
+            // is only used to initialize UNKNOWN descriptor fields (SecurityState,
+            // AccessType, etc.), so this doesn't affect register output semantics.
+            match arg1!() {
+                Val::List(xs) => Some(xs.into_iter().next().expect("internal_pick on empty list")),
+                v => panic!("internal_pick on non-list: {:?}", v),
+            }
+        }
 
         _ => panic!("unimplemented builtin: {}", name),
+    }
+}
+
+fn eq_anything(a: Val, b: Val) -> Val {
+    match (a, b) {
+        (Val::Bits(x), Val::Bits(y)) => Val::Bits(Bv::from_bool(x == y)),
+        (Val::Int(x), Val::Int(y)) => Val::Bits(Bv::from_bool(x == y)),
+        (Val::Unit, Val::Unit) => Val::Bits(bv_true()),
+        (Val::Enum(x), Val::Enum(y)) => Val::Bits(Bv::from_bool(x == y)),
+        (Val::Ctor(xn, xv), Val::Ctor(yn, yv)) => {
+            if xn != yn { Val::Bits(bv_false()) } else { eq_anything(*xv, *yv) }
+        }
+        (Val::Struct(xs), Val::Struct(ys)) => {
+            let all_eq = xs.into_iter().all(|(k, xv)| {
+                let yv = ys[&k].clone();
+                match eq_anything(xv, yv) {
+                    Val::Bits(b) => b == bv_true(),
+                    _ => false,
+                }
+            });
+            Val::Bits(Bv::from_bool(all_eq))
+        }
+        (Val::List(xs), Val::List(ys)) => {
+            Val::Bits(Bv::from_bool(xs.len() == ys.len() && xs.into_iter().zip(ys).all(|(x, y)| {
+                matches!(eq_anything(x, y), Val::Bits(b) if b == bv_true())
+            })))
+        }
+        (Val::List(xs), Val::Unit) | (Val::Unit, Val::List(xs)) => Val::Bits(Bv::from_bool(xs.is_empty())),
+        (Val::SymBv(a), Val::SymBv(b)) => sym_bv(BvExpr::cmp(CmpOp::Eq, a, b)),
+        (Val::SymBv(a), Val::Bits(b)) => sym_bv(BvExpr::cmp(CmpOp::Eq, a, BvExpr::Lit(b))),
+        (Val::Bits(a), Val::SymBv(b)) => sym_bv(BvExpr::cmp(CmpOp::Eq, BvExpr::Lit(a), b)),
+        (_, _) => Val::Bits(bv_false()),
+    }
+}
+
+fn real_binop(mut args: Vec<Val>, concrete: fn(Rational, Rational) -> Rational, op: RealBinop) -> Option<Val> {
+    let a = args.remove(0);
+    let b = args.remove(0);
+    match (a, b) {
+        (Val::Real(x), Val::Real(y)) => Some(Val::Real(concrete(x, y))),
+        (a, b) => {
+            let ea = to_real_expr(a).unwrap();
+            let eb = to_real_expr(b).unwrap();
+            Some(sym_real(RealExpr::Binop(op, Box::new(ea), Box::new(eb))))
+        }
+    }
+}
+
+fn real_unop(mut args: Vec<Val>, concrete: fn(Rational) -> Rational, op: RealUnop) -> Option<Val> {
+    let a = args.remove(0);
+    match a {
+        Val::Real(x) => Some(Val::Real(concrete(x))),
+        a => Some(sym_real(RealExpr::Unop(op, Box::new(to_real_expr(a).unwrap())))),
+    }
+}
+
+fn real_cmp(mut args: Vec<Val>, op: CmpOp) -> Option<Val> {
+    let a = args.remove(0);
+    let b = args.remove(0);
+    match (&a, &b) {
+        (Val::Real(x), Val::Real(y)) => {
+            let result = match op {
+                CmpOp::Eq => x == y,
+                CmpOp::Neq => x != y,
+                CmpOp::IntLt => x < y,
+                CmpOp::IntGt => x > y,
+                CmpOp::IntLteq => x <= y,
+                CmpOp::IntGteq => x >= y,
+                _ => panic!("real_cmp: unexpected op {:?}", op),
+            };
+            Some(bool_val(result))
+        }
+        _ => {
+            let ea = to_real_expr(a).unwrap();
+            let eb = to_real_expr(b).unwrap();
+            Some(sym_bv(BvExpr::real_cmp(op, ea, eb)))
+        }
     }
 }
 
@@ -492,15 +759,15 @@ pub fn eval_internal(fn_name: isla_lib::ir::Name, mut args: Vec<Val>) -> Option<
                 let result = if idx == 0 && w == 1 {
                     bit_bv
                 } else if idx == 0 {
-                    let hi = BvExpr::extract(w - 1, 1, bv_expr);
-                    BvExpr::concat(vec![hi, bit_bv])
+                    let hi = BvExpr::extract(1..w, bv_expr);
+                    BvExpr::concat(vec![bit_bv, hi])
                 } else if idx == w - 1 {
-                    let lo = BvExpr::extract(idx - 1, 0, bv_expr);
-                    BvExpr::concat(vec![bit_bv, lo])
+                    let lo = BvExpr::extract(0..idx, bv_expr);
+                    BvExpr::concat(vec![lo, bit_bv])
                 } else {
-                    let hi = BvExpr::extract(w - 1, idx + 1, bv_expr.clone());
-                    let lo = BvExpr::extract(idx - 1, 0, bv_expr);
-                    BvExpr::concat(vec![hi, bit_bv, lo])
+                    let hi = BvExpr::extract(idx + 1..w, bv_expr.clone());
+                    let lo = BvExpr::extract(0..idx, bv_expr);
+                    BvExpr::concat(vec![lo, bit_bv, hi])
                 };
                 Some(sym_bv(result))
             }

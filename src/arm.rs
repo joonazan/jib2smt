@@ -49,8 +49,8 @@ pub fn init_registers(env: &mut Env, symtab: &Symtab, ctx: &crate::Ctx) {
     pstate.insert(symtab.lookup("zC"), sym1("PSTATE_C"));
     pstate.insert(symtab.lookup("zV"), sym1("PSTATE_V"));
     for field in ["zA", "zALLINT", "zD", "zDIT", "zE", "zEXLOCK", "zF",
-                   "zI", "zIL", "zJ", "zPAN", "zPM", "zPPEND", "zQ",
-                   "zSM", "zSP", "zSS", "zSSBS", "zT", "zTCO", "zUAO"] {
+                   "zI", "zIL", "zJ", "znRW", "zPAN", "zPM", "zPPEND", "zQ",
+                   "zSM", "zSP", "zSS", "zSSBS", "zT", "zTCO", "zUAO", "zZA"] {
         pstate.insert(symtab.lookup(field), bv1_zero.clone());
     }
     pstate.insert(symtab.lookup("zBTYPE"), Val::Bits(Bv::zeros(2)));
@@ -59,6 +59,12 @@ pub fn init_registers(env: &mut Env, symtab: &Symtab, ctx: &crate::Ctx) {
     pstate.insert(symtab.lookup("zIT"), Val::Bits(Bv::zeros(8)));
     pstate.insert(symtab.lookup("zM"), Val::Bits(Bv::zeros(5)));
     env.insert(symtab.lookup(&zencode::encode("PSTATE")), Val::Struct(pstate));
+
+    // FPCR: all zeros = round-to-nearest-even, no flush-to-zero, no traps.
+    // TODO: make symbolic once ITE merging avoids branch explosion
+    let mut fpcr = HashMap::new();
+    fpcr.insert(symtab.lookup("zbits"), Val::Bits(Bv::zeros(64)));
+    env.insert(symtab.lookup(&zencode::encode("FPCR")), Val::Struct(fpcr));
 
     // Run InitFeatureImpl to populate FeatureImpl from FEAT_*_IMPLEMENTED registers
     let init_features = symtab.lookup(&zencode::encode("InitFeatureImpl"));

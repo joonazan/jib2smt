@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead};
+use std::time::{Duration, Instant};
 
 mod arm;
 mod builtins;
@@ -102,7 +103,7 @@ fn main() {
         });
     }
 
-    let ctx = Ctx {
+    let mut ctx = Ctx {
         symtab: &symtab,
         functions,
         extern_names,
@@ -111,6 +112,7 @@ fn main() {
         read_fns,
         set_fns,
         all_output_names,
+        deadline: Instant::now(), // placeholder, set per-instruction
     };
 
     // env is globals (registers, config defaults, etc.)
@@ -151,7 +153,7 @@ fn main() {
             .split_once('\t')
             .expect("expected tab-separated instruction name and encoding");
         let opcode = parse_encoding(enc_str);
-        eprintln!("Instruction: {}, opcode: {:?}", instr_name, opcode);
+        ctx.deadline = Instant::now() + Duration::from_secs(10);
 
         let (params, decode_body) = ctx.functions.get(&execute_fn).unwrap();
         let decode_args = arm::execute_args(opcode);
@@ -161,10 +163,13 @@ fn main() {
         }
         let tree = execute(decode_body, 0, locals, globals.clone(), Vec::new(), &ctx);
 
-        let n_leaves = count_leaves(&tree);
-        eprintln!("{} execution path(s)", n_leaves);
+        if timed_out(&tree) {
+            eprintln!("TIMEOUT: {}\t{}", instr_name, enc_str);
+        } else {
+            //eprintln!("{}: {} path(s)", instr_name, count_leaves(&tree));
+        }
 
-        print_tree(&tree, &ctx);
+        //print_tree(&tree, &ctx);
     }
 }
 
@@ -175,10 +180,12 @@ pub enum ExecTree {
     Leaf(Outputs),
     /// Condition is a width-1 BvExpr.
     Branch(BvExpr, Box<ExecTree>, Box<ExecTree>),
+    TimedOut,
 }
 
 type Env = im::HashMap<Name, Val>;
 
+#[allow(dead_code)]
 fn print_tree(tree: &ExecTree, ctx: &Ctx) {
     match tree {
         ExecTree::Leaf(env) => {
@@ -206,6 +213,9 @@ fn print_tree(tree: &ExecTree, ctx: &Ctx) {
             print_tree(else_tree, ctx);
             println!("}}");
         }
+        ExecTree::TimedOut => {
+            println!("(timed out)");
+        }
     }
 }
 
@@ -231,6 +241,7 @@ struct Ctx<'ir> {
     read_fns: HashMap<Name, usize>,
     set_fns: HashMap<Name, usize>,
     all_output_names: HashSet<Name>,
+    deadline: Instant,
 }
 
 type FnBody<'a> = (&'a [Name], &'a [Instr<Name, B64>]);
@@ -238,6 +249,29 @@ type FnBody<'a> = (&'a [Name], &'a [Instr<Name, B64>]);
 impl<'ir> Ctx<'ir> {
     fn decode_name(&self, n: Name) -> String {
         zencode::decode(self.symtab.to_str(n))
+    }
+}
+
+fn default_val(ty: &Ty<Name>, type_info: &IRTypeInfo) -> Val {
+    match ty {
+        Ty::Unit => Val::Unit,
+        Ty::Bool | Ty::Bit => Val::Bits(Bv::zeros(1)),
+        Ty::Bits(n) => Val::Bits(Bv::zeros(*n)),
+        Ty::I64 | Ty::I128 => Val::Int(BigInt::from(0)),
+        Ty::Enum(id) => Val::Enum(*id),
+        Ty::Struct(id) => {
+            let fields = type_info.structs.get(id).unwrap();
+            Val::Struct(
+                fields
+                    .iter()
+                    .map(|(k, ty)| (*k, default_val(ty, type_info)))
+                    .collect(),
+            )
+        }
+        Ty::List(_) => Val::List(vec![]),
+        Ty::Vector(inner) => Val::Vec(vec![default_val(inner, type_info)]),
+        Ty::FixedVector(n, inner) => Val::Vec(vec![default_val(inner, type_info); *n as usize]),
+        _ => Val::Unit,
     }
 }
 
@@ -333,6 +367,7 @@ fn parse_encoding(enc: &str) -> Val {
     }
 
     assert!(!parts.is_empty(), "empty encoding");
+    parts.reverse();
     sym_bv(BvExpr::concat(parts))
 }
 
@@ -368,7 +403,10 @@ fn run_concrete<'ir>(
             return globals;
         }
         match &body[pc] {
-            Instr::Decl(_, _, _) => pc += 1,
+            Instr::Decl(id, ty, _) => {
+                locals.insert(*id, default_val(ty, ctx.type_info));
+                pc += 1;
+            }
             Instr::Init(id, _, exp, _) => {
                 let v = eval_exp(exp, &locals, &globals, ctx);
                 locals.insert(*id, v);
@@ -487,8 +525,8 @@ fn try_builtin(fn_name: Name, arg_vals: &[Val], env: &mut Env, ctx: &Ctx) -> Opt
         }
         return Some(Val::Unit);
     }
-    // Extern builtins
-    if let Some(ext) = ctx.extern_names.get(&fn_name) {
+    // Extern builtins — only if there is no IR function body for this name
+    if let Some(ext) = ctx.extern_names.get(&fn_name) && !ctx.functions.contains_key(&fn_name) {
         let r = builtins::eval_builtin(ext, arg_vals.to_vec())
             .unwrap_or_else(|| panic!("builtin '{}' returned None (unimplemented)", ext));
         return Some(r);
@@ -526,7 +564,10 @@ fn execute<'ir>(
             return ExecTree::Leaf(extract_outputs(&globals, ctx));
         }
         match &body[pc] {
-            Instr::Decl(_, _, _) => pc += 1,
+            Instr::Decl(id, ty, _) => {
+                locals.insert(*id, default_val(ty, ctx.type_info));
+                pc += 1;
+            }
             Instr::Init(id, _, exp, _) => {
                 let v = eval_exp(exp, &locals, &globals, ctx);
                 locals.insert(*id, v);
@@ -543,9 +584,13 @@ fn execute<'ir>(
                     Some(true) => pc = *target,
                     Some(false) => pc += 1,
                     None => {
+                        if Instant::now() > ctx.deadline {
+                            return ExecTree::TimedOut;
+                        }
                         let cond_expr = to_bv(cond_val.clone()).unwrap_or_else(|| {
                             panic!("non-bitvector branch in {:?}: {:?}", body[pc], cond_val)
                         });
+                        eprintln!("  branch on: {:?}", cond_expr);
                         let then_tree = execute(
                             body,
                             *target,
@@ -687,13 +732,21 @@ fn eval_exp(exp: &Exp<Name>, locals: &Env, globals: &Env, ctx: &Ctx) -> Val {
             }
         }
         Exp::Kind(variant, exp) => {
-            Val::Ctor(*variant, Box::new(eval_exp(exp, locals, globals, ctx)))
+            let val = eval_exp(exp, locals, globals, ctx);
+            // Isla's Kind returns true when the ctor does NOT match (used as jump-to-else).
+            let is_mismatch = !matches!(&val, Val::Ctor(v, _) if v == variant);
+            Val::Bits(Bv::from_bool(is_mismatch))
         }
         Exp::Unwrap(variant, exp) => {
             let val = eval_exp(exp, locals, globals, ctx);
             match val {
                 Val::Ctor(v, inner) if v == *variant => *inner,
-                _ => panic!("unwrap {:?} on {:?}", ctx.decode_name(*variant), val),
+                Val::Ctor(v, _) => panic!(
+                    "unwrap {} on {}",
+                    ctx.decode_name(*variant),
+                    ctx.decode_name(v)
+                ),
+                ref v => panic!("unwrap {} on {:?}", ctx.decode_name(*variant), v),
             }
         }
         Exp::Call(op, args) => {
@@ -896,7 +949,7 @@ fn eval_op(op: Op, mut args: Vec<Val>) -> Val {
                 .expect("symbolic slice start");
             match bv {
                 Val::Bits(b) => Val::Bits(b.slice(s, width)),
-                Val::SymBv(e) => sym_bv(BvExpr::extract(s + width - 1, s, e)),
+                Val::SymBv(e) => sym_bv(BvExpr::extract(s..s + width, e)),
                 v => panic!("Op::Slice on non-bitvector: {:?}", v),
             }
         }
@@ -908,7 +961,7 @@ fn eval_op(op: Op, mut args: Vec<Val>) -> Val {
                     let old = e.width();
                     if width > old {
                         let zeros = BvExpr::Lit(Bv::zeros(width - old));
-                        sym_bv(BvExpr::concat(vec![zeros, e]))
+                        sym_bv(BvExpr::concat(vec![e, zeros]))
                     } else {
                         sym_bv(e)
                     }
@@ -936,7 +989,7 @@ fn eval_op(op: Op, mut args: Vec<Val>) -> Val {
             let (a, b) = arg2!();
             match (a, b) {
                 (Val::Bits(x), Val::Bits(y)) => Val::Bits(x.append(&y)),
-                (a, b) => sym_bv(BvExpr::concat(vec![to_bv(a).unwrap(), to_bv(b).unwrap()])),
+                (a, b) => sym_bv(BvExpr::concat(vec![to_bv(b).unwrap(), to_bv(a).unwrap()])),
             }
         }
         Op::Bvaccess => {
@@ -965,5 +1018,14 @@ fn count_leaves(tree: &ExecTree) -> usize {
     match tree {
         ExecTree::Leaf(_) => 1,
         ExecTree::Branch(_, t, e) => count_leaves(t) + count_leaves(e),
+        ExecTree::TimedOut => 0,
+    }
+}
+
+fn timed_out(tree: &ExecTree) -> bool {
+    match tree {
+        ExecTree::Leaf(_) => false,
+        ExecTree::Branch(_, t, e) => timed_out(t) || timed_out(e),
+        ExecTree::TimedOut => true,
     }
 }
