@@ -89,9 +89,14 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
         }
         "tdiv_int" | "ediv_int" => {
             let (a, b) = arg2!();
-            let d = as_int(&b)?;
-            if *d == 0 { return None; }
-            Some(int_val(BigInt::from(as_int(&a)? / d)))
+            match (as_int(&a), as_int(&b)) {
+                (Some(x), Some(y)) => Some(int_val(BigInt::from(x / y))),
+                _ => {
+                    let ea = to_int_expr(a).unwrap();
+                    let eb = to_int_expr(b).unwrap();
+                    Some(sym_int(IntExpr::Div(Box::new(ea), Box::new(eb))))
+                }
+            }
         }
         "tmod_int" | "emod_int" => {
             let (a, b) = arg2!();
@@ -144,15 +149,33 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
         }
         "shl_mach_int" => {
             let (a, b) = arg2!();
-            let x: i64 = as_int(&a)?.try_into().unwrap();
-            let y: u32 = as_int(&b)?.try_into().unwrap();
-            Some(int_val(x << y))
+            match (as_int(&a), as_int(&b)) {
+                (Some(x), Some(y)) => {
+                    let x: i64 = x.try_into().unwrap();
+                    let shift: u32 = y.try_into().unwrap();
+                    Some(int_val(x << shift))
+                }
+                _ => {
+                    let ea = to_int_expr(a).unwrap();
+                    let eb = to_int_expr(b).unwrap();
+                    Some(sym_int(ea << eb))
+                }
+            }
         }
         "shr_mach_int" => {
             let (a, b) = arg2!();
-            let x: i64 = as_int(&a)?.try_into().unwrap();
-            let y: u32 = as_int(&b)?.try_into().unwrap();
-            Some(int_val(x >> y))
+            match (as_int(&a), as_int(&b)) {
+                (Some(x), Some(y)) => {
+                    let x: i64 = x.try_into().unwrap();
+                    let shift: u32 = y.try_into().unwrap();
+                    Some(int_val(x >> shift))
+                }
+                _ => {
+                    let ea = to_int_expr(a).unwrap();
+                    let eb = to_int_expr(b).unwrap();
+                    Some(sym_int(ea >> eb))
+                }
+            }
         }
 
         "%i->%i64" | "%i64->%i" => {

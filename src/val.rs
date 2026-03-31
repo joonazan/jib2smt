@@ -478,6 +478,7 @@ pub enum IntExpr {
     Neg(Box<IntExpr>),
     Shl(Box<IntExpr>, Box<IntExpr>),
     Shr(Box<IntExpr>, Box<IntExpr>),
+    Div(Box<IntExpr>, Box<IntExpr>),
 }
 
 impl IntExpr {
