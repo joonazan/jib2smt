@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 
 pub struct LoopAnalysis {
     /// Maps the PC of a back-edge Jump/Goto to (loop ID, header PC).
-    pub back_edge_loop: HashMap<usize, (usize, usize)>,
+    back_edge_loop: HashMap<usize, (usize, usize)>,
     /// Keys are block-start PCs (all blocks). Value is a bitmask indexed by loop ID.
     block_loops: BTreeMap<usize, Vec<bool>>,
     pub n_loops: usize,
