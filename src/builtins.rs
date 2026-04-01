@@ -1,5 +1,6 @@
 // Mapping from Sail builtin extern names to implementations.
 
+use std::rc::Rc;
 use crate::val::*;
 
 fn bool_val(b: bool) -> Val { Val::Bits(Bv::from_bool(b)) }
@@ -97,7 +98,7 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
                 _ => {
                     let ea = to_int_expr(a).unwrap();
                     let eb = to_int_expr(b).unwrap();
-                    Some(sym_int(IntExpr::Binop(IntBinop::Div, Box::new(ea), Box::new(eb))))
+                    Some(sym_int(IntExpr::Binop(IntBinop::Div, Rc::new(ea), Rc::new(eb))))
                 }
             }
         }
@@ -108,7 +109,7 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
                 _ => {
                     let ea = to_int_expr(a).unwrap();
                     let eb = to_int_expr(b).unwrap();
-                    Some(sym_int(IntExpr::Binop(IntBinop::Mod, Box::new(ea), Box::new(eb))))
+                    Some(sym_int(IntExpr::Binop(IntBinop::Mod, Rc::new(ea), Rc::new(eb))))
                 }
             }
         }
@@ -124,7 +125,7 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
             let v = arg1!();
             match as_int(&v) {
                 Some(n) => Some(int_val(n.clone().abs())),
-                None => Some(sym_int(IntExpr::Unop(IntUnop::Abs, Box::new(to_int_expr(v).unwrap())))),
+                None => Some(sym_int(IntExpr::Unop(IntUnop::Abs, Rc::new(to_int_expr(v).unwrap())))),
             }
         }
         "pow2" => {
@@ -243,7 +244,7 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
                 (bits, shift) => {
                     let ebv = to_bv(bits).unwrap();
                     let w = ebv.width();
-                    Some(sym_bv(BvExpr::op(BvOp::Lshr, vec![ebv, BvExpr::Int2Bv(w, Box::new(to_int_expr(shift).unwrap()))])))
+                    Some(sym_bv(BvExpr::op(BvOp::Lshr, vec![ebv, BvExpr::Int2Bv(w, Rc::new(to_int_expr(shift).unwrap()))])))
                 }
             }
         }
@@ -254,7 +255,7 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
                 (bits, shift) => {
                     let ebv = to_bv(bits).unwrap();
                     let w = ebv.width();
-                    Some(sym_bv(BvExpr::op(BvOp::Ashr, vec![ebv, BvExpr::Int2Bv(w, Box::new(to_int_expr(shift).unwrap()))])))
+                    Some(sym_bv(BvExpr::op(BvOp::Ashr, vec![ebv, BvExpr::Int2Bv(w, Rc::new(to_int_expr(shift).unwrap()))])))
                 }
             }
         }
@@ -265,7 +266,7 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
                 (bits, shift) => {
                     let ebv = to_bv(bits).unwrap();
                     let w = ebv.width();
-                    Some(sym_bv(BvExpr::op(BvOp::Shl, vec![ebv, BvExpr::Int2Bv(w, Box::new(to_int_expr(shift).unwrap()))])))
+                    Some(sym_bv(BvExpr::op(BvOp::Shl, vec![ebv, BvExpr::Int2Bv(w, Rc::new(to_int_expr(shift).unwrap()))])))
                 }
             }
         }
@@ -274,7 +275,7 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
             let op = if name == "add_bits_int" { BvOp::Add } else { BvOp::Sub };
             let ebv = to_bv(bits).unwrap();
             let w = ebv.width();
-            let en = BvExpr::Int2Bv(w, Box::new(to_int_expr(n).unwrap()));
+            let en = BvExpr::Int2Bv(w, Rc::new(to_int_expr(n).unwrap()));
             Some(sym_bv(BvExpr::op(op, vec![ebv, en])))
         }
         "undefined_vector" => {
@@ -352,10 +353,10 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
                         Some(sym_bv(BvExpr::extract(0..new_len, e)))
                     } else {
                         let ext = new_len - old_w;
-                        let sign_bit = BvExpr::Extract(old_w - 1..old_w, Box::new(e.clone()));
+                        let sign_bit = BvExpr::Extract(old_w - 1..old_w, Rc::new(e.clone()));
                         let ones = BvExpr::Lit(Bv::from_u64(u64::MAX, ext));
                         let zeros = BvExpr::Lit(Bv::zeros(ext));
-                        let fill = BvExpr::Ite(Box::new(sign_bit), Box::new(ones), Box::new(zeros));
+                        let fill = BvExpr::Ite(Rc::new(sign_bit), Rc::new(ones), Rc::new(zeros));
                         Some(sym_bv(BvExpr::concat(vec![e, fill])))
                     }
                 }
@@ -567,7 +568,7 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
             match v {
                 Val::Int(n) => Some(Val::Real(Rational::from(n))),
                 Val::Bits(bv) => Some(Val::Real(Rational::from(bv.signed()))),
-                _ => Some(sym_real(RealExpr::FromInt(Box::new(to_int_expr(v).unwrap())))),
+                _ => Some(sym_real(RealExpr::FromInt(Rc::new(to_int_expr(v).unwrap())))),
             }
         }
         "eq_real" => { real_cmp(args, CmpOp::Eq) }
@@ -602,21 +603,21 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
                 (a, b) => {
                     let ea = to_real_expr(a).unwrap();
                     let eb = to_int_expr(b).unwrap();
-                    Some(sym_real(RealExpr::Pow(Box::new(ea), Box::new(eb))))
+                    Some(sym_real(RealExpr::Pow(Rc::new(ea), Rc::new(eb))))
                 }
             }
         }
         "round_down" => {
             match arg1!() {
                 Val::Real(x) => Some(int_val(x.floor().numer().clone())),
-                Val::SymReal(e) => Some(sym_int(IntExpr::Floor(Box::new(e)))),
+                Val::SymReal(e) => Some(sym_int(IntExpr::Floor(Rc::new(e)))),
                 a => panic!("round_down on non-real: {:?}", a),
             }
         }
         "round_up" => {
             match arg1!() {
                 Val::Real(x) => Some(int_val(x.ceil().numer().clone())),
-                Val::SymReal(e) => Some(sym_int(IntExpr::Ceil(Box::new(e)))),
+                Val::SymReal(e) => Some(sym_int(IntExpr::Ceil(Rc::new(e)))),
                 a => panic!("round_up on non-real: {:?}", a),
             }
         }
@@ -700,7 +701,7 @@ fn real_binop(mut args: Vec<Val>, concrete: fn(Rational, Rational) -> Rational, 
         (a, b) => {
             let ea = to_real_expr(a).unwrap();
             let eb = to_real_expr(b).unwrap();
-            Some(sym_real(RealExpr::Binop(op, Box::new(ea), Box::new(eb))))
+            Some(sym_real(RealExpr::Binop(op, Rc::new(ea), Rc::new(eb))))
         }
     }
 }
@@ -709,7 +710,7 @@ fn real_unop(mut args: Vec<Val>, concrete: fn(Rational) -> Rational, op: RealUno
     let a = args.remove(0);
     match a {
         Val::Real(x) => Some(Val::Real(concrete(x))),
-        a => Some(sym_real(RealExpr::Unop(op, Box::new(to_real_expr(a).unwrap())))),
+        a => Some(sym_real(RealExpr::Unop(op, Rc::new(to_real_expr(a).unwrap())))),
     }
 }
 

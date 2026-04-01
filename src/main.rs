@@ -3,14 +3,17 @@ use isla_lib::{
     ir::*,
     ir_lexer, ir_parser, zencode,
 };
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 mod arm;
 mod builtins;
+pub mod loop_analysis;
 pub mod val;
 
 use val::{
@@ -103,6 +106,7 @@ fn main() {
         });
     }
 
+    let loop_cache = functions.values().map(|(_, b)| (b.as_ptr() as usize, OnceCell::new())).collect();
     let mut ctx = Ctx {
         symtab: &symtab,
         functions,
@@ -113,6 +117,7 @@ fn main() {
         set_fns,
         all_output_names,
         deadline: Instant::now(), // placeholder, set per-instruction
+        loop_cache,
     };
 
     // env is globals (registers, config defaults, etc.)
@@ -153,7 +158,7 @@ fn main() {
             .split_once('\t')
             .expect("expected tab-separated instruction name and encoding");
         let opcode = parse_encoding(enc_str);
-        ctx.deadline = Instant::now() + Duration::from_secs(10);
+        ctx.deadline = Instant::now() + Duration::from_secs(60);
 
         let (params, decode_body) = ctx.functions.get(&execute_fn).unwrap();
         let decode_args = arm::execute_args(opcode);
@@ -161,29 +166,322 @@ fn main() {
         for (param, val) in params.iter().zip(decode_args) {
             locals.insert(*param, val);
         }
-        let tree = execute(decode_body, 0, locals, globals.clone(), Vec::new(), &ctx);
+        let mut convergence = HashMap::new();
+        let mut tree = execute(
+            decode_body,
+            0,
+            locals,
+            globals.clone(),
+            Vec::new(),
+            &ctx,
+            &mut convergence,
+            LoopState::new(ctx.loop_analysis(decode_body)),
+        );
+
+        // Print pre-merge tree
+        while let Some(new_tree) = resolve_one_merge(&tree, &mut convergence, &ctx) {
+            tree = new_tree;
+        }
 
         if timed_out(&tree) {
             eprintln!("TIMEOUT: {}\t{}", instr_name, enc_str);
         } else {
-            //eprintln!("{}: {} path(s)", instr_name, count_leaves(&tree));
+            eprintln!("{}: {} path(s)", instr_name, count_leaves(&tree));
         }
+        //print_convergence_stats(&tree);
 
+        //print_dot(&tree, &ctx);
         //print_tree(&tree, &ctx);
+    }
+}
+
+/// Find the shallowest Converged node (BFS) and resolve it.
+/// Returns true if a merge was performed.
+fn resolve_one_merge<'ir>(
+    tree: &ExecTree<'ir>,
+    convergence: &mut HashMap<BranchPointId, BranchSnapshot>,
+    ctx: &Ctx<'ir>,
+) -> Option<ExecTree<'ir>> {
+    match tree {
+        ExecTree::Converged {
+            target,
+            body,
+            pc,
+            locals,
+            globals,
+            stack,
+        } => {
+            if let Some(snap) = convergence.get(target).cloned() {
+                let merged_locals = merge_envs(&snap.cond, &snap.locals, locals);
+                let merged_globals = merge_envs(&snap.cond, &snap.globals, globals);
+                convergence.clear();
+                return Some(execute(
+                    body,
+                    *pc,
+                    merged_locals,
+                    merged_globals,
+                    stack.clone(),
+                    ctx,
+                    convergence,
+                    LoopState::new(ctx.loop_analysis(body)),
+                ));
+            }
+            None
+        }
+        ExecTree::Branch(bp_id, cond, then_tree, else_tree) => {
+            // If either child is Converged, resolve it — the merge replaces this Branch entirely
+            if let Some(merged) = resolve_one_merge(else_tree, convergence, ctx) {
+                return Some(merged);
+            }
+            if let Some(merged) = resolve_one_merge(then_tree, convergence, ctx) {
+                return Some(merged);
+            }
+            None
+        }
+        _ => None,
     }
 }
 
 /// Output map: only the register values we care about.
 type Outputs = HashMap<Name, Val>;
 
-pub enum ExecTree {
+pub enum ExecTree<'ir> {
     Leaf(Outputs),
-    /// Condition is a width-1 BvExpr.
-    Branch(BvExpr, Box<ExecTree>, Box<ExecTree>),
+    Branch(BranchPointId, BvExpr, Rc<ExecTree<'ir>>, Rc<ExecTree<'ir>>),
     TimedOut,
+    /// Else-side stopped at a previously-visited branch point.
+    Converged {
+        target: BranchPointId,
+        /// Frozen execution state for resuming after merge.
+        body: &'ir [Instr<Name, B64>],
+        pc: usize,
+        locals: Env,
+        globals: Env,
+        stack: Vec<Frame<'ir>>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CodeLoc {
+    body: usize,
+    pc: usize,
+    loop_iterations: Vec<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct BranchPointId {
+    loc: CodeLoc,
+    return_stack: Vec<CodeLoc>,
+}
+
+/// Tracks loop iteration counts during execution of one function body.
+#[derive(Clone)]
+struct LoopState {
+    analysis: Rc<loop_analysis::LoopAnalysis>,
+    /// Current iteration count per loop ID.
+    counts: Vec<usize>,
+}
+
+impl LoopState {
+    fn new(analysis: Rc<loop_analysis::LoopAnalysis>) -> Self {
+        let n_loops = analysis.n_loops;
+        Self { analysis, counts: vec![0; n_loops] }
+    }
+
+    /// Called when a jump to `new_pc` is taken from instruction at `jump_pc`.
+    fn on_jump(&mut self, jump_pc: usize, new_pc: usize) {
+        // If this jump is a back edge and we're actually taking the back-edge
+        // direction (not the fallthrough of a conditional Jump), increment.
+        if let Some((loop_id, header_pc)) = self.analysis.loop_of_back_edge(jump_pc) {
+            if new_pc == header_pc {
+                self.counts[loop_id] += 1;
+            }
+        }
+        // Reset counts for loops we've left
+        for (loop_id, count) in self.counts.iter_mut().enumerate() {
+            if *count > 0 {
+                let in_loop_before = self.analysis.loops_at(jump_pc).contains(&loop_id);
+                let in_loop_after = self.analysis.loops_at(new_pc).contains(&loop_id);
+                if in_loop_before && !in_loop_after {
+                    *count = 0;
+                }
+            }
+        }
+    }
+
+}
+
+fn code_loc(body: &[Instr<Name, B64>], pc: usize, loop_state: &LoopState) -> CodeLoc {
+    CodeLoc {
+        body: body.as_ptr() as usize,
+        pc,
+        loop_iterations: loop_state.counts.clone(),
+    }
+}
+
+fn count_env_diff(a: &Env, b: &Env) -> usize {
+    let mut diff = 0;
+    for (k, va) in a.iter() {
+        match b.get(k) {
+            Some(vb) => {
+                if va != vb {
+                    diff += 1;
+                }
+            }
+            None => diff += 1,
+        }
+    }
+    for k in b.keys() {
+        if !a.contains_key(k) {
+            diff += 1;
+        }
+    }
+    diff
+}
+
+/// Merge two environments with ITE. `cond` true → use `then_env`, false → `else_env`.
+fn merge_envs(cond: &BvExpr, then_env: &Env, else_env: &Env) -> Env {
+    let mut merged = else_env.clone();
+    for (k, then_val) in then_env.iter() {
+        if let Some(else_val) = else_env.get(k) {
+            if then_val != else_val {
+                merged.insert(*k, merge_vals(cond, then_val, else_val));
+            }
+        } else {
+            merged.insert(*k, then_val.clone());
+        }
+    }
+    merged
+}
+
+fn merge_vals(cond: &BvExpr, then_val: &Val, else_val: &Val) -> Val {
+    if let (Some(a), Some(b)) = (to_bv(then_val.clone()), to_bv(else_val.clone())) {
+        assert_eq!(
+            a.width(),
+            b.width(),
+            "merge_vals: width mismatch: {:?} vs {:?}",
+            then_val,
+            else_val
+        );
+        return sym_bv(BvExpr::ite(cond.clone(), a, b));
+    }
+    panic!(
+        "merge_vals: can't merge {:?} and {:?}\nThis is likely a loop counter or element index that should not differ at this convergence point.",
+        then_val, else_val
+    );
+}
+
+fn env_diff_details(a: &Env, b: &Env, ctx: &Ctx) -> Vec<String> {
+    let mut diffs = vec![];
+    for (k, va) in a.iter() {
+        match b.get(k) {
+            Some(vb) => {
+                if va != vb {
+                    diffs.push(format!("{}: {:?} vs {:?}", ctx.decode_name(*k), va, vb));
+                }
+            }
+            None => diffs.push(format!("{}(missing): {:?}", ctx.decode_name(*k), va)),
+        }
+    }
+    for (k, vb) in b.iter() {
+        if !a.contains_key(k) {
+            diffs.push(format!("{}(extra): {:?}", ctx.decode_name(*k), vb));
+        }
+    }
+    diffs
+}
+
+/// State snapshot at a branch point, for convergence comparison.
+#[derive(Clone)]
+struct BranchSnapshot {
+    cond: BvExpr,
+    locals: Env,
+    globals: Env,
 }
 
 type Env = im::HashMap<Name, Val>;
+
+fn print_dot(tree: &ExecTree, ctx: &Ctx) {
+    struct DotState {
+        counter: usize,
+        bp_to_node: HashMap<BranchPointId, usize>,
+        converge_edges: Vec<(usize, BranchPointId)>,
+    }
+
+    fn walk(tree: &ExecTree, ctx: &Ctx, s: &mut DotState) -> usize {
+        let my_id = s.counter;
+        s.counter += 1;
+        match tree {
+            ExecTree::Leaf(env) => {
+                let mut parts = vec![];
+                for fam in &ctx.reg_families {
+                    for (i, out_name) in fam.output_names.iter().enumerate() {
+                        if let Some(v) = env.get(out_name) {
+                            let name = if fam.count == 1 {
+                                fam.prefix.to_string()
+                            } else {
+                                format!("{}{}", fam.prefix, i)
+                            };
+                            parts.push(format!("{} = {:?}", name, v));
+                        }
+                    }
+                }
+                let label = if parts.is_empty() {
+                    "(no outputs)".into()
+                } else {
+                    parts.join("\\n")
+                };
+                println!("  n{} [label=\"{}\"];", my_id, label.replace('"', "'"));
+            }
+            ExecTree::Branch(bp_id, cond, then_tree, else_tree) => {
+                let cond_s = format!("{:?}", cond).replace('"', "'");
+                let cond_short = if cond_s.len() > 80 {
+                    format!("{}...", &cond_s[..77])
+                } else {
+                    cond_s
+                };
+                println!("  n{} [shape=diamond label=\"{}\"];", my_id, cond_short);
+                s.bp_to_node.insert(bp_id.clone(), my_id);
+                let t = walk(then_tree, ctx, s);
+                let e = walk(else_tree, ctx, s);
+                println!("  n{} -> n{} [label=\"T\"];", my_id, t);
+                println!("  n{} -> n{} [label=\"F\"];", my_id, e);
+            }
+            ExecTree::TimedOut => {
+                println!(
+                    "  n{} [label=\"TIMEOUT\" style=filled fillcolor=red];",
+                    my_id
+                );
+            }
+            ExecTree::Converged { target, .. } => {
+                println!(
+                    "  n{} [label=\"CONVERGED\" style=filled fillcolor=yellow];",
+                    my_id
+                );
+                s.converge_edges.push((my_id, target.clone()));
+            }
+        }
+        my_id
+    }
+
+    println!("digraph {{");
+    println!("  node [shape=box fontsize=10];");
+    let mut s = DotState {
+        counter: 0,
+        bp_to_node: HashMap::new(),
+        converge_edges: vec![],
+    };
+    walk(tree, ctx, &mut s);
+    for (from, target) in &s.converge_edges {
+        if let Some(&to) = s.bp_to_node.get(target) {
+            println!(
+                "  n{} -> n{} [style=dashed color=orange constraint=false];",
+                from, to
+            );
+        }
+    }
+    println!("}}");
+}
 
 #[allow(dead_code)]
 fn print_tree(tree: &ExecTree, ctx: &Ctx) {
@@ -206,7 +504,7 @@ fn print_tree(tree: &ExecTree, ctx: &Ctx) {
                 eprintln!("(leaf with no register outputs)");
             }
         }
-        ExecTree::Branch(cond, then_tree, else_tree) => {
+        ExecTree::Branch(_, cond, then_tree, else_tree) => {
             println!("if {:?} {{", cond);
             print_tree(then_tree, ctx);
             println!("}} else {{");
@@ -215,6 +513,9 @@ fn print_tree(tree: &ExecTree, ctx: &Ctx) {
         }
         ExecTree::TimedOut => {
             println!("(timed out)");
+        }
+        ExecTree::Converged { .. } => {
+            println!("(converged)");
         }
     }
 }
@@ -242,6 +543,18 @@ struct Ctx<'ir> {
     set_fns: HashMap<Name, usize>,
     all_output_names: HashSet<Name>,
     deadline: Instant,
+    loop_cache: HashMap<usize, OnceCell<Rc<loop_analysis::LoopAnalysis>>>,
+}
+
+impl<'ir> Ctx<'ir> {
+    fn loop_analysis(&self, body: &[Instr<Name, B64>]) -> Rc<loop_analysis::LoopAnalysis> {
+        let key = body.as_ptr() as usize;
+        if let Some(cell) = self.loop_cache.get(&key) {
+            cell.get_or_init(|| Rc::new(loop_analysis::LoopAnalysis::new(body))).clone()
+        } else {
+            Rc::new(loop_analysis::LoopAnalysis::new(body))
+        }
+    }
 }
 
 type FnBody<'a> = (&'a [Name], &'a [Instr<Name, B64>]);
@@ -377,6 +690,7 @@ struct Frame<'ir> {
     pc: usize,
     return_loc: Loc<Name>,
     saved_locals: Env,
+    saved_loop_state: LoopState,
 }
 
 /// Run a body to completion with no symbolic branching. Returns globals.
@@ -440,6 +754,7 @@ fn run_concrete<'ir>(
                         pc: pc + 1,
                         return_loc: loc.clone(),
                         saved_locals: locals,
+                        saved_loop_state: LoopState::new(ctx.loop_analysis(body)),
                     });
                     locals = Env::new();
                     for (param, val) in params.iter().zip(arg_vals) {
@@ -526,7 +841,9 @@ fn try_builtin(fn_name: Name, arg_vals: &[Val], env: &mut Env, ctx: &Ctx) -> Opt
         return Some(Val::Unit);
     }
     // Extern builtins — only if there is no IR function body for this name
-    if let Some(ext) = ctx.extern_names.get(&fn_name) && !ctx.functions.contains_key(&fn_name) {
+    if let Some(ext) = ctx.extern_names.get(&fn_name)
+        && !ctx.functions.contains_key(&fn_name)
+    {
         let r = builtins::eval_builtin(ext, arg_vals.to_vec())
             .unwrap_or_else(|| panic!("builtin '{}' returned None (unimplemented)", ext));
         return Some(r);
@@ -550,7 +867,9 @@ fn execute<'ir>(
     mut globals: Env,
     mut stack: Vec<Frame<'ir>>,
     ctx: &Ctx<'ir>,
-) -> ExecTree {
+    convergence: &mut HashMap<BranchPointId, BranchSnapshot>,
+    mut loop_state: LoopState,
+) -> ExecTree<'ir> {
     loop {
         if pc >= body.len() {
             if let Some(frame) = stack.pop() {
@@ -559,6 +878,7 @@ fn execute<'ir>(
                 assign(&frame.return_loc, ret, &mut locals, &mut globals);
                 body = frame.body;
                 pc = frame.pc;
+                loop_state = frame.saved_loop_state;
                 continue;
             }
             return ExecTree::Leaf(extract_outputs(&globals, ctx));
@@ -581,16 +901,51 @@ fn execute<'ir>(
             Instr::Jump(cond, target, _) => {
                 let cond_val = eval_exp(cond, &locals, &globals, ctx);
                 match cond_val.is_true() {
-                    Some(true) => pc = *target,
-                    Some(false) => pc += 1,
+                    Some(true) => {
+                        loop_state.on_jump(pc, *target);
+                        pc = *target;
+                    }
+                    Some(false) => {
+                        loop_state.on_jump(pc, pc + 1);
+                        pc += 1;
+                    }
                     None => {
                         if Instant::now() > ctx.deadline {
                             return ExecTree::TimedOut;
                         }
+
+                        let return_stack: Vec<CodeLoc> = stack
+                            .iter()
+                            .map(|f| code_loc(f.body, f.pc, &f.saved_loop_state))
+                            .collect();
+                        let bp_id = BranchPointId {
+                            loc: code_loc(body, pc, &loop_state),
+                            return_stack,
+                        };
+
+                        if convergence.contains_key(&bp_id) {
+                            return ExecTree::Converged {
+                                target: bp_id,
+                                body,
+                                pc,
+                                locals,
+                                globals,
+                                stack,
+                            };
+                        }
+
                         let cond_expr = to_bv(cond_val.clone()).unwrap_or_else(|| {
                             panic!("non-bitvector branch in {:?}: {:?}", body[pc], cond_val)
                         });
-                        eprintln!("  branch on: {:?}", cond_expr);
+
+                        let snapshot = BranchSnapshot {
+                            cond: cond_expr.clone(),
+                            locals: locals.clone(),
+                            globals: globals.clone(),
+                        };
+
+                        let mut then_loop_state = loop_state.clone();
+                        then_loop_state.on_jump(pc, *target);
                         let then_tree = execute(
                             body,
                             *target,
@@ -598,17 +953,38 @@ fn execute<'ir>(
                             globals.clone(),
                             stack.clone(),
                             ctx,
+                            convergence,
+                            then_loop_state,
                         );
-                        let else_tree = execute(body, pc + 1, locals, globals, stack, ctx);
+
+                        let mut else_loop_state = loop_state;
+                        else_loop_state.on_jump(pc, pc + 1);
+                        let else_tree = execute(
+                            body,
+                            pc + 1,
+                            locals,
+                            globals,
+                            stack,
+                            ctx,
+                            convergence,
+                            else_loop_state,
+                        );
+
+                        convergence.insert(bp_id.clone(), snapshot);
+
                         return ExecTree::Branch(
+                            bp_id,
                             cond_expr,
-                            Box::new(then_tree),
-                            Box::new(else_tree),
+                            Rc::new(then_tree),
+                            Rc::new(else_tree),
                         );
                     }
                 }
             }
-            Instr::Goto(target) => pc = *target,
+            Instr::Goto(target) => {
+                loop_state.on_jump(pc, *target);
+                pc = *target;
+            }
             Instr::Call(loc, _, name, args, _) => {
                 let arg_vals: Vec<Val> = args
                     .iter()
@@ -627,12 +1003,14 @@ fn execute<'ir>(
                         pc: pc + 1,
                         return_loc: loc.clone(),
                         saved_locals: locals,
+                        saved_loop_state: loop_state,
                     });
-                    // Fresh locals with just the params
+                    // Fresh locals and loop state for the callee
                     locals = Env::new();
                     for (param, val) in params.iter().zip(arg_vals) {
                         locals.insert(*param, val);
                     }
+                    loop_state = LoopState::new(ctx.loop_analysis(callee_body));
                     body = callee_body;
                     pc = 0;
                 }
@@ -644,6 +1022,7 @@ fn execute<'ir>(
                     assign(&frame.return_loc, ret, &mut locals, &mut globals);
                     body = frame.body;
                     pc = frame.pc;
+                    loop_state = frame.saved_loop_state;
                 } else {
                     return ExecTree::Leaf(extract_outputs(&globals, ctx));
                 }
@@ -1017,15 +1396,28 @@ fn sym_bv_binop(op: BvOp, a: Val, b: Val) -> Val {
 fn count_leaves(tree: &ExecTree) -> usize {
     match tree {
         ExecTree::Leaf(_) => 1,
-        ExecTree::Branch(_, t, e) => count_leaves(t) + count_leaves(e),
-        ExecTree::TimedOut => 0,
+        ExecTree::Branch(_, _, t, e) => count_leaves(t) + count_leaves(e),
+        ExecTree::TimedOut | ExecTree::Converged { .. } => 0,
     }
 }
 
 fn timed_out(tree: &ExecTree) -> bool {
     match tree {
-        ExecTree::Leaf(_) => false,
-        ExecTree::Branch(_, t, e) => timed_out(t) || timed_out(e),
+        ExecTree::Leaf(_) | ExecTree::Converged { .. } => false,
+        ExecTree::Branch(_, _, t, e) => timed_out(t) || timed_out(e),
         ExecTree::TimedOut => true,
+    }
+}
+
+fn print_convergence_stats(tree: &ExecTree) {
+    match tree {
+        ExecTree::Converged { .. } => {
+            eprintln!("  CONVERGED");
+        }
+        ExecTree::Branch(_, _, t, e) => {
+            print_convergence_stats(t);
+            print_convergence_stats(e);
+        }
+        _ => {}
     }
 }
