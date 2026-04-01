@@ -71,13 +71,7 @@ impl Bv {
     }
 
     pub fn slice(&self, lo: u32, len: u32) -> Self {
-        let mut result = Bv::zeros(len);
-        for i in 0..len {
-            if self.bit(lo + i) {
-                result.set_bit(i, true);
-            }
-        }
-        result
+        Bv::get_slice_int(len, &self.data, lo)
     }
 
     pub fn update_subrange(&self, lo: u32, val: &Bv) -> Self {
@@ -89,32 +83,15 @@ impl Bv {
     }
 
     pub fn append(&self, other: &Bv) -> Self {
-        let new_width = self.width + other.width;
-        let mut result = Bv::zeros(new_width);
-        for i in 0..other.width {
-            if other.bit(i) {
-                result.set_bit(i, true);
-            }
+        Bv {
+            width: self.width + other.width,
+            data: (self.data.clone() << other.width) | other.data.clone(),
         }
-        for i in 0..self.width {
-            if self.bit(i) {
-                result.set_bit(other.width + i, true);
-            }
-        }
-        result
     }
 
     pub fn zero_extend(&self, new_width: u32) -> Self {
-        if new_width <= self.width {
-            return self.clone();
-        }
-        let mut result = Bv::zeros(new_width);
-        for i in 0..self.width {
-            if self.bit(i) {
-                result.set_bit(i, true);
-            }
-        }
-        result
+        assert!(new_width >= self.width, "zero_extend: new_width {} < current width {}", new_width, self.width);
+        Bv { data: self.data.clone(), width: new_width }
     }
 
     pub fn lower_u64(&self) -> u64 {
@@ -227,12 +204,8 @@ impl Bv {
     }
 
     pub fn get_slice_int(len: u32, int_val: &BigInt, start: u32) -> Self {
-        let mut result = Bv::zeros(len);
-        for i in 0..len {
-            if int_val.get_bit(start + i) {
-                result.set_bit(i, true);
-            }
-        }
+        let mut result = Bv { width: len, data: int_val.clone() >> start };
+        result.mask_top();
         result
     }
 }
@@ -263,6 +236,7 @@ impl fmt::Debug for Bv {
 /// Runtime value — either concrete or symbolic.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Val {
+    Uninitialized,
     Int(BigInt),
     Bits(Bv),
     Unit,
@@ -403,10 +377,14 @@ impl BvExpr {
         }
     }
 
-    pub fn extract(range: std::ops::Range<u32>, inner: BvExpr) -> BvExpr {
+    pub fn extract(range: std::ops::Range<u32>, inner: impl Into<Rc<BvExpr>>) -> BvExpr {
+        let inner: Rc<BvExpr> = inner.into();
         let lo = range.start;
         let hi = range.end; // exclusive
-        match inner {
+        if lo == 0 && hi == inner.width() {
+            return (*inner).clone();
+        }
+        match &*inner {
             BvExpr::Lit(bv) => BvExpr::Lit(bv.slice(lo, hi - lo)),
             BvExpr::Concat(parts) => {
                 // Parts are LSB-first: parts[0] starts at bit 0.
@@ -434,9 +412,9 @@ impl BvExpr {
                 BvExpr::concat(overlapping)
             }
             BvExpr::Extract(inner_range, e) => {
-                BvExpr::Extract(inner_range.start + lo..inner_range.start + hi, e)
+                BvExpr::Extract(inner_range.start + lo..inner_range.start + hi, e.clone())
             }
-            inner => BvExpr::Extract(lo..hi, Rc::new(inner)),
+            _ => BvExpr::Extract(lo..hi, inner),
         }
     }
 

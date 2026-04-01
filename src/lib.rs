@@ -4,7 +4,7 @@ use isla_lib::{
     ir_lexer, ir_parser, zencode,
 };
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -35,7 +35,11 @@ impl IrData {
             .parse(&mut symtab, ir_lexer::new_ir_lexer(src))
             .unwrap_or_else(|e| panic!("Parse error: {}", e));
         let type_info = IRTypeInfo::new(&defs);
-        IrData { defs, symtab, type_info }
+        IrData {
+            defs,
+            symtab,
+            type_info,
+        }
     }
 }
 
@@ -82,17 +86,16 @@ impl<'ir> Engine<'ir> {
         env.insert(CURRENT_EXCEPTION, Val::Unit);
 
         for def in &ir.defs {
-            if let Def::Register(name, _, _) = def
+            if let Def::Register(name, ty, _) = def
                 && !env.contains_key(name)
             {
-                env.insert(*name, Val::Bits(Bv::zeros(64)));
+                env.insert(*name, zero_val(ty, &ir.type_info));
             }
         }
 
         let mut reg_families = Vec::new();
         let mut read_fns = HashMap::new();
         let mut set_fns = HashMap::new();
-        let mut all_output_names = HashSet::new();
 
         for (prefix, read, set, width, count) in arm::reg_families() {
             let idx = reg_families.len();
@@ -114,9 +117,6 @@ impl<'ir> Engine<'ir> {
                     })
                     .collect()
             };
-            for n in &output_names {
-                all_output_names.insert(*n);
-            }
             reg_families.push(RegFamily {
                 prefix,
                 width,
@@ -137,7 +137,6 @@ impl<'ir> Engine<'ir> {
             reg_families,
             read_fns,
             set_fns,
-            all_output_names,
             deadline: Instant::now(),
             loop_cache,
         };
@@ -166,7 +165,11 @@ impl<'ir> Engine<'ir> {
 
         let execute_fn = ir.symtab.lookup(&zencode::encode(arm::execute_fn()));
 
-        Engine { ctx, globals, execute_fn }
+        Engine {
+            ctx,
+            globals,
+            execute_fn,
+        }
     }
 
     pub fn run(&mut self, encoding_line: &str) -> RunResult {
@@ -174,7 +177,7 @@ impl<'ir> Engine<'ir> {
             .split_once('\t')
             .expect("expected tab-separated instruction name and encoding");
         let opcode = parse_encoding(enc_str.trim());
-        self.ctx.deadline = Instant::now() + Duration::from_secs(60);
+        self.ctx.deadline = Instant::now() + Duration::from_secs(10);
 
         let (params, decode_body) = self.ctx.functions.get(&self.execute_fn).unwrap();
         let decode_args = arm::execute_args(opcode);
@@ -252,10 +255,8 @@ fn resolve_one_merge<'ir>(
     }
 }
 
-type Outputs = HashMap<Name, Val>;
-
 pub(crate) enum ExecTree<'ir> {
-    Leaf(Outputs),
+    Leaf(Env),
     Branch(BranchPointId, BvExpr, Rc<ExecTree<'ir>>, Rc<ExecTree<'ir>>),
     TimedOut,
     Converged {
@@ -290,12 +291,16 @@ struct LoopState {
 impl LoopState {
     fn new(analysis: Rc<loop_analysis::LoopAnalysis>) -> Self {
         let n_loops = analysis.n_loops;
-        Self { analysis, counts: vec![0; n_loops] }
+        Self {
+            analysis,
+            counts: vec![0; n_loops],
+        }
     }
 
     fn on_jump(&mut self, jump_pc: usize, new_pc: usize) {
         if let Some((loop_id, header_pc)) = self.analysis.loop_of_back_edge(jump_pc)
-            && new_pc == header_pc {
+            && new_pc == header_pc
+        {
             self.counts[loop_id] += 1;
         }
         for (loop_id, count) in self.counts.iter_mut().enumerate() {
@@ -319,62 +324,79 @@ fn code_loc(body: &[Instr<Name, B64>], pc: usize, loop_state: &LoopState) -> Cod
 }
 
 fn merge_envs<'a>(cond: &BvExpr, then_env: &Env, else_env: &Env, ctx: &Ctx<'a>) -> Env {
-    let mut merged = else_env.clone();
-    for (k, then_val) in then_env.iter() {
-        if let Some(else_val) = else_env.get(k) {
-            if then_val != else_val
-                && let Some(v) = merge_vals(cond, k, then_val, else_val, ctx) {
-                merged.insert(*k, v);
-            }
+    then_env.clone().union_with(else_env.clone(), |a, b| {
+        if a == b {
+            a
         } else {
-            merged.insert(*k, then_val.clone());
+            merge_vals(cond, &a, &b, ctx).unwrap_or(Val::Uninitialized)
         }
-    }
-    merged
+    })
 }
 
-fn merge_vals<'a>(cond: &BvExpr, key: &Name, then_val: &Val, else_val: &Val, ctx: &Ctx<'a>) -> Option<Val> {
+fn merge_vals<'a>(cond: &BvExpr, then_val: &Val, else_val: &Val, ctx: &Ctx<'a>) -> Option<Val> {
     if let (Some(a), Some(b)) = (to_bv(then_val.clone()), to_bv(else_val.clone())) {
         if a.width() != b.width() {
+            // Width mismatch: one branch assigned this variable at a different width than the
+            // other. This happens for variables written inside a loop body that are never read
+            // after the merge. Returning None makes the variable unassigned in the merged env,
+            // so reading it will panic.
             return None;
         }
         return Some(sym_bv(BvExpr::ite(cond.clone(), a, b)));
     }
     if let (Some(a), Some(b)) = (to_int_expr(then_val.clone()), to_int_expr(else_val.clone())) {
-        return Some(sym_int(IntExpr::Ite(Rc::new(cond.clone()), Rc::new(a), Rc::new(b))));
+        return Some(sym_int(IntExpr::Ite(
+            Rc::new(cond.clone()),
+            Rc::new(a),
+            Rc::new(b),
+        )));
     }
-    if let (Some(a), Some(b)) = (to_real_expr(then_val.clone()), to_real_expr(else_val.clone())) {
-        return Some(sym_real(RealExpr::Ite(Rc::new(cond.clone()), Rc::new(a), Rc::new(b))));
+    if let (Some(a), Some(b)) = (
+        to_real_expr(then_val.clone()),
+        to_real_expr(else_val.clone()),
+    ) {
+        return Some(sym_real(RealExpr::Ite(
+            Rc::new(cond.clone()),
+            Rc::new(a),
+            Rc::new(b),
+        )));
     }
-    if let (Val::Enum(a), Val::Enum(b)) = (then_val, else_val) {
-        let ea = ctx.enum_to_bv(*a);
-        let eb = ctx.enum_to_bv(*b);
-        return Some(sym_bv(BvExpr::ite(cond.clone(), ea, eb)));
-    }
-    if let (Val::Struct(then_fields), Val::Struct(else_fields)) = (then_val, else_val) {
-        let mut merged = else_fields.clone();
-        for (k, then_v) in then_fields.iter() {
-            if let Some(else_v) = else_fields.get(k) {
-                if then_v != else_v
-                    && let Some(v) = merge_vals(cond, k, then_v, else_v, ctx) {
-                    merged.insert(*k, v);
+    match (then_val, else_val) {
+        (Val::Enum(a), Val::Enum(b)) => Some(sym_bv(BvExpr::ite(
+            cond.clone(),
+            ctx.enum_to_bv(*a),
+            ctx.enum_to_bv(*b),
+        ))),
+        (Val::Struct(then_fields), Val::Struct(else_fields)) => {
+            let mut merged = else_fields.clone();
+            for (k, then_v) in then_fields.iter() {
+                if let Some(else_v) = else_fields.get(k) {
+                    if then_v != else_v {
+                        merged.insert(
+                            *k,
+                            merge_vals(cond, then_v, else_v, ctx)
+                                .expect("unmergeable struct field"),
+                        );
+                    }
+                } else {
+                    merged.insert(*k, then_v.clone());
                 }
-            } else {
-                merged.insert(*k, then_v.clone());
             }
+            Some(Val::Struct(merged))
         }
-        return Some(Val::Struct(merged));
+        (Val::Uninitialized, _) | (_, Val::Uninitialized) => None,
+        _ => panic!(
+            "merge_vals: can't merge {} and {}",
+            match then_val {
+                Val::Enum(n) => format!("Enum({})", ctx.decode_name(*n)),
+                v => format!("{:?}", v),
+            },
+            match else_val {
+                Val::Enum(n) => format!("Enum({})", ctx.decode_name(*n)),
+                v => format!("{:?}", v),
+            },
+        ),
     }
-    let decode = |v: &Val| -> String {
-        match v {
-            Val::Enum(n) => format!("Enum({})", ctx.decode_name(*n)),
-            other => format!("{:?}", other),
-        }
-    };
-    panic!(
-        "merge_vals: can't merge key={} {} and {}",
-        ctx.decode_name(*key), decode(then_val), decode(else_val)
-    );
 }
 
 #[derive(Clone)]
@@ -527,7 +549,6 @@ struct Ctx<'ir> {
     reg_families: Vec<RegFamily>,
     read_fns: HashMap<Name, usize>,
     set_fns: HashMap<Name, usize>,
-    all_output_names: HashSet<Name>,
     deadline: Instant,
     loop_cache: HashMap<usize, OnceCell<Rc<loop_analysis::LoopAnalysis>>>,
 }
@@ -536,7 +557,8 @@ impl<'ir> Ctx<'ir> {
     fn loop_analysis(&self, body: &[Instr<Name, B64>]) -> Rc<loop_analysis::LoopAnalysis> {
         let key = body.as_ptr() as usize;
         if let Some(cell) = self.loop_cache.get(&key) {
-            cell.get_or_init(|| Rc::new(loop_analysis::LoopAnalysis::new(body))).clone()
+            cell.get_or_init(|| Rc::new(loop_analysis::LoopAnalysis::new(body)))
+                .clone()
         } else {
             Rc::new(loop_analysis::LoopAnalysis::new(body))
         }
@@ -559,11 +581,6 @@ impl<'ir> Ctx<'ir> {
 
 fn default_val(ty: &Ty<Name>, type_info: &IRTypeInfo) -> Val {
     match ty {
-        Ty::Unit => Val::Unit,
-        Ty::Bool | Ty::Bit => Val::Bits(Bv::zeros(1)),
-        Ty::Bits(n) => Val::Bits(Bv::zeros(*n)),
-        Ty::I64 | Ty::I128 => Val::Int(BigInt::from(0)),
-        Ty::Enum(id) => Val::Enum(*id),
         Ty::Struct(id) => {
             let fields = type_info.structs.get(id).unwrap();
             Val::Struct(
@@ -573,10 +590,52 @@ fn default_val(ty: &Ty<Name>, type_info: &IRTypeInfo) -> Val {
                     .collect(),
             )
         }
-        Ty::List(_) => Val::List(vec![]),
         Ty::Vector(inner) => Val::Vec(vec![default_val(inner, type_info)]),
         Ty::FixedVector(n, inner) => Val::Vec(vec![default_val(inner, type_info); *n as usize]),
-        _ => Val::Unit,
+        Ty::List(_) => Val::List(vec![]),
+        Ty::I64
+        | Ty::I128
+        | Ty::AnyBits
+        | Ty::Bits(_)
+        | Ty::Unit
+        | Ty::Bool
+        | Ty::Bit
+        | Ty::String
+        | Ty::Real
+        | Ty::Enum(_)
+        | Ty::Union(_)
+        | Ty::Ref(_)
+        | Ty::Float(_)
+        | Ty::RoundingMode => Val::Uninitialized,
+    }
+}
+
+fn zero_val(ty: &Ty<Name>, type_info: &IRTypeInfo) -> Val {
+    match ty {
+        Ty::Bits(n) => Val::Bits(Bv::zeros(*n)),
+        Ty::Bool | Ty::Bit => Val::Bits(bv_false()),
+        Ty::I64 | Ty::I128 => Val::Int(BigInt::from(0)),
+        Ty::Enum(id) => Val::Enum(*id),
+        Ty::Struct(id) => {
+            let fields = type_info.structs.get(id).unwrap();
+            Val::Struct(
+                fields
+                    .iter()
+                    .map(|(k, ty)| (*k, zero_val(ty, type_info)))
+                    .collect(),
+            )
+        }
+        Ty::FixedVector(n, inner) => Val::Vec(vec![zero_val(inner, type_info); *n as usize]),
+        Ty::Vector(inner) => Val::Vec(vec![zero_val(inner, type_info)]),
+        Ty::List(_) => Val::List(vec![]),
+        Ty::Unit => Val::Unit,
+        Ty::Union(_)
+        | Ty::Ref(_)
+        | Ty::String
+        | Ty::Real
+        | Ty::AnyBits
+        | Ty::Float(_)
+        | Ty::RoundingMode => Val::Unit,
     }
 }
 
@@ -669,99 +728,21 @@ struct Frame<'ir> {
     saved_loop_state: LoopState,
 }
 
-fn run_concrete<'ir>(
-    initial_body: &'ir [Instr<Name, B64>],
-    mut globals: Env,
-    ctx: &Ctx<'ir>,
-) -> Env {
-    let mut body = initial_body;
-    let mut pc = 0;
-    let mut locals = Env::new();
-    let mut stack: Vec<Frame> = Vec::new();
-    loop {
-        if pc >= body.len() {
-            if let Some(frame) = stack.pop() {
-                let ret = locals.get(&RETURN).cloned().unwrap_or(Val::Unit);
-                locals = frame.saved_locals;
-                assign(&frame.return_loc, ret, &mut locals, &mut globals);
-                body = frame.body;
-                pc = frame.pc;
-                continue;
-            }
-            return globals;
-        }
-        match &body[pc] {
-            Instr::Decl(id, ty, _) => {
-                locals.insert(*id, default_val(ty, ctx.type_info));
-                pc += 1;
-            }
-            Instr::Init(id, _, exp, _) => {
-                let v = eval_exp(exp, &locals, &globals, ctx);
-                locals.insert(*id, v);
-                pc += 1;
-            }
-            Instr::Copy(loc, exp, _) => {
-                let v = eval_exp(exp, &locals, &globals, ctx);
-                assign(loc, v, &mut locals, &mut globals);
-                pc += 1;
-            }
-            Instr::Jump(cond, target, _) => {
-                match eval_exp(cond, &locals, &globals, ctx).is_true() {
-                    Some(true) => pc = *target,
-                    Some(false) => pc += 1,
-                    _ => panic!("symbolic branch in concrete execution"),
-                }
-            }
-            Instr::Goto(target) => pc = *target,
-            Instr::Call(loc, _, name, args, _) => {
-                let arg_vals: Vec<Val> = args
-                    .iter()
-                    .map(|a| eval_exp(a, &locals, &globals, ctx))
-                    .collect();
-                if let Some(ret) = try_builtin(*name, &arg_vals, &mut globals, ctx) {
-                    assign(loc, ret, &mut locals, &mut globals);
-                    pc += 1;
-                } else {
-                    let (params, callee_body) = ctx.functions.get(name).unwrap();
-                    stack.push(Frame {
-                        body,
-                        pc: pc + 1,
-                        return_loc: loc.clone(),
-                        saved_locals: locals,
-                        saved_loop_state: LoopState::new(ctx.loop_analysis(body)),
-                    });
-                    locals = Env::new();
-                    for (param, val) in params.iter().zip(arg_vals) {
-                        locals.insert(*param, val);
-                    }
-                    body = callee_body;
-                    pc = 0;
-                }
-            }
-            Instr::End | Instr::Arbitrary | Instr::Exit(_, _) => {
-                if let Some(frame) = stack.pop() {
-                    let ret = locals.get(&RETURN).cloned().unwrap_or(Val::Unit);
-                    locals = frame.saved_locals;
-                    assign(&frame.return_loc, ret, &mut locals, &mut globals);
-                    body = frame.body;
-                    pc = frame.pc;
-                } else {
-                    return globals;
-                }
-            }
-            instr => panic!("unhandled instruction: {:?}", instr),
-        }
+fn run_concrete<'ir>(initial_body: &'ir [Instr<Name, B64>], globals: Env, ctx: &Ctx<'ir>) -> Env {
+    let mut convergence = HashMap::new();
+    match execute(
+        initial_body,
+        0,
+        Env::new(),
+        globals,
+        Vec::new(),
+        ctx,
+        &mut convergence,
+        LoopState::new(ctx.loop_analysis(initial_body)),
+    ) {
+        ExecTree::Leaf(globals) => globals,
+        _ => panic!("run_concrete: unexpected symbolic branch"),
     }
-}
-
-fn extract_outputs(env: &Env, ctx: &Ctx) -> Outputs {
-    let mut out = Outputs::new();
-    for name in &ctx.all_output_names {
-        if let Some(v) = env.get(name) {
-            out.insert(*name, v.clone());
-        }
-    }
-    out
 }
 
 fn try_builtin(fn_name: Name, arg_vals: &[Val], env: &mut Env, ctx: &Ctx) -> Option<Val> {
@@ -849,7 +830,7 @@ fn execute<'ir>(
                 loop_state = frame.saved_loop_state;
                 continue;
             }
-            return ExecTree::Leaf(extract_outputs(&globals, ctx));
+            return ExecTree::Leaf(globals);
         }
         match &body[pc] {
             Instr::Decl(id, ty, _) => {
@@ -991,7 +972,7 @@ fn execute<'ir>(
                     pc = frame.pc;
                     loop_state = frame.saved_loop_state;
                 } else {
-                    return ExecTree::Leaf(extract_outputs(&globals, ctx));
+                    return ExecTree::Leaf(globals);
                 }
             }
             instr => panic!("unhandled instruction: {:?}", instr),
@@ -1144,35 +1125,22 @@ fn eval_op(op: Op, mut args: Vec<Val>, ctx: &Ctx) -> Val {
                 (a, b) => sym_bv_binop(BvOp::Or, a, b),
             }
         }
-        Op::Eq => {
+        op @ (Op::Eq | Op::Neq) => {
             let (a, b) = arg2!();
+            let cmp_op = match op {
+                Op::Eq => CmpOp::Eq,
+                _ => CmpOp::Neq,
+            };
             match (&a, &b) {
-                (Val::Bits(x), Val::Bits(y)) => bool_val(x == y),
-                (Val::Int(x), Val::Int(y)) => bool_val(x == y),
-                (Val::Enum(x), Val::Enum(y)) => bool_val(x == y),
-                _ => {
-                    let to_bv_or_enum = |v: Val| -> Option<BvExpr> {
-                        to_bv(v.clone()).or_else(|| match v {
-                            Val::Enum(n) => Some(ctx.enum_to_bv(n)),
-                            _ => None,
-                        })
-                    };
-                    match (to_bv_or_enum(a.clone()), to_bv_or_enum(b.clone())) {
-                        (Some(ea), Some(eb)) => sym_bv(BvExpr::cmp(CmpOp::Eq, ea, eb)),
-                        _ => match (to_int_expr(a.clone()), to_int_expr(b.clone())) {
-                            (Some(ea), Some(eb)) => sym_bv(BvExpr::int_cmp(CmpOp::Eq, ea, eb)),
-                            _ => panic!("Op::Eq on incompatible values: {:?} {:?}", a, b),
-                        },
-                    }
+                (Val::Bits(x), Val::Bits(y)) => {
+                    bool_val(if cmp_op == CmpOp::Eq { x == y } else { x != y })
                 }
-            }
-        }
-        Op::Neq => {
-            let (a, b) = arg2!();
-            match (&a, &b) {
-                (Val::Bits(x), Val::Bits(y)) => bool_val(x != y),
-                (Val::Int(x), Val::Int(y)) => bool_val(x != y),
-                (Val::Enum(x), Val::Enum(y)) => bool_val(x != y),
+                (Val::Int(x), Val::Int(y)) => {
+                    bool_val(if cmp_op == CmpOp::Eq { x == y } else { x != y })
+                }
+                (Val::Enum(x), Val::Enum(y)) => {
+                    bool_val(if cmp_op == CmpOp::Eq { x == y } else { x != y })
+                }
                 _ => {
                     let to_bv_or_enum = |v: Val| -> Option<BvExpr> {
                         to_bv(v.clone()).or_else(|| match v {
@@ -1181,10 +1149,10 @@ fn eval_op(op: Op, mut args: Vec<Val>, ctx: &Ctx) -> Val {
                         })
                     };
                     match (to_bv_or_enum(a.clone()), to_bv_or_enum(b.clone())) {
-                        (Some(ea), Some(eb)) => sym_bv(BvExpr::cmp(CmpOp::Neq, ea, eb)),
+                        (Some(ea), Some(eb)) => sym_bv(BvExpr::cmp(cmp_op, ea, eb)),
                         _ => match (to_int_expr(a.clone()), to_int_expr(b.clone())) {
-                            (Some(ea), Some(eb)) => sym_bv(BvExpr::int_cmp(CmpOp::Neq, ea, eb)),
-                            _ => panic!("Op::Neq on incompatible values: {:?} {:?}", a, b),
+                            (Some(ea), Some(eb)) => sym_bv(BvExpr::int_cmp(cmp_op, ea, eb)),
+                            _ => panic!("Op::{:?} on incompatible values: {:?} {:?}", op, a, b),
                         },
                     }
                 }
