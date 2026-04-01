@@ -473,16 +473,15 @@ impl BvExpr {
 
     pub fn op(op: BvOp, args: Vec<BvExpr>) -> BvExpr {
         // Fold Not(Lit) and binop(Lit, Lit) concretely
-        if args.len() == 1 {
-            if let BvExpr::Lit(x) = &args[0] {
+        if args.len() == 1
+            && let BvExpr::Lit(x) = &args[0] {
                 return match op {
                     BvOp::Not => BvExpr::Lit(x.not()),
                     _ => BvExpr::Op(op, args.into()),
                 };
             }
-        }
-        if args.len() == 2 {
-            if let (BvExpr::Lit(x), BvExpr::Lit(y)) = (&args[0], &args[1]) {
+        if args.len() == 2
+            && let (BvExpr::Lit(x), BvExpr::Lit(y)) = (&args[0], &args[1]) {
                 return BvExpr::Lit(match op {
                     BvOp::And => x.and(y),
                     BvOp::Or => x.or(y),
@@ -492,7 +491,6 @@ impl BvExpr {
                     _ => return BvExpr::Op(op, args.into()),
                 });
             }
-        }
         BvExpr::Op(op, args.into())
     }
 

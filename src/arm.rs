@@ -6,7 +6,7 @@ use isla_lib::zencode;
 use crate::val::{BigInt, Bv, BvExpr, Val, bv_false};
 use crate::{Env, RegWidth, run_concrete};
 
-pub fn reg_families() -> Vec<(&'static str, &'static str, Option<&'static str>, RegWidth, u32)> {
+pub(crate) fn reg_families() -> Vec<(&'static str, &'static str, Option<&'static str>, RegWidth, u32)> {
     vec![
         ("X",  "X_read",  Some("X_set"),  RegWidth::Dynamic,    31),
         ("V",  "V_read",  Some("V_set"),  RegWidth::Dynamic,    32),
@@ -33,7 +33,7 @@ pub fn execute_args(opcode: Val) -> Vec<Val> {
 }
 
 /// Initialize ARM-specific registers: PSTATE, FeatureImpl, SEE, and run InitFeatureImpl.
-pub fn init_registers(env: &mut Env, symtab: &Symtab, ctx: &crate::Ctx) {
+pub(crate) fn init_registers(env: &mut Env, symtab: &Symtab, ctx: &crate::Ctx) {
     env.insert(symtab.lookup(&zencode::encode("SEE")), Val::Int(BigInt::from(-1)));
 
     // FeatureImpl: 259-element bool vector, populated by InitFeatureImpl

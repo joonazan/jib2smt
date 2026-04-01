@@ -129,7 +129,7 @@ impl<'ir> Engine<'ir> {
             .values()
             .map(|(_, b)| (b.as_ptr() as usize, OnceCell::new()))
             .collect();
-        let mut ctx = Ctx {
+        let ctx = Ctx {
             symtab: &ir.symtab,
             functions,
             extern_names,
@@ -239,7 +239,7 @@ fn resolve_one_merge<'ir>(
             }
             None
         }
-        ExecTree::Branch(bp_id, cond, then_tree, else_tree) => {
+        ExecTree::Branch(_bp_id, _cond, then_tree, else_tree) => {
             if let Some(merged) = resolve_one_merge(else_tree, convergence, ctx) {
                 return Some(merged);
             }
@@ -254,7 +254,7 @@ fn resolve_one_merge<'ir>(
 
 type Outputs = HashMap<Name, Val>;
 
-pub enum ExecTree<'ir> {
+pub(crate) enum ExecTree<'ir> {
     Leaf(Outputs),
     Branch(BranchPointId, BvExpr, Rc<ExecTree<'ir>>, Rc<ExecTree<'ir>>),
     TimedOut,
@@ -294,10 +294,9 @@ impl LoopState {
     }
 
     fn on_jump(&mut self, jump_pc: usize, new_pc: usize) {
-        if let Some((loop_id, header_pc)) = self.analysis.loop_of_back_edge(jump_pc) {
-            if new_pc == header_pc {
-                self.counts[loop_id] += 1;
-            }
+        if let Some((loop_id, header_pc)) = self.analysis.loop_of_back_edge(jump_pc)
+            && new_pc == header_pc {
+            self.counts[loop_id] += 1;
         }
         for (loop_id, count) in self.counts.iter_mut().enumerate() {
             if *count > 0 {
@@ -319,34 +318,13 @@ fn code_loc(body: &[Instr<Name, B64>], pc: usize, loop_state: &LoopState) -> Cod
     }
 }
 
-fn count_env_diff(a: &Env, b: &Env) -> usize {
-    let mut diff = 0;
-    for (k, va) in a.iter() {
-        match b.get(k) {
-            Some(vb) => {
-                if va != vb {
-                    diff += 1;
-                }
-            }
-            None => diff += 1,
-        }
-    }
-    for k in b.keys() {
-        if !a.contains_key(k) {
-            diff += 1;
-        }
-    }
-    diff
-}
-
 fn merge_envs<'a>(cond: &BvExpr, then_env: &Env, else_env: &Env, ctx: &Ctx<'a>) -> Env {
     let mut merged = else_env.clone();
     for (k, then_val) in then_env.iter() {
         if let Some(else_val) = else_env.get(k) {
-            if then_val != else_val {
-                if let Some(v) = merge_vals(cond, k, then_val, else_val, ctx) {
-                    merged.insert(*k, v);
-                }
+            if then_val != else_val
+                && let Some(v) = merge_vals(cond, k, then_val, else_val, ctx) {
+                merged.insert(*k, v);
             }
         } else {
             merged.insert(*k, then_val.clone());
@@ -377,10 +355,9 @@ fn merge_vals<'a>(cond: &BvExpr, key: &Name, then_val: &Val, else_val: &Val, ctx
         let mut merged = else_fields.clone();
         for (k, then_v) in then_fields.iter() {
             if let Some(else_v) = else_fields.get(k) {
-                if then_v != else_v {
-                    if let Some(v) = merge_vals(cond, k, then_v, else_v, ctx) {
-                        merged.insert(*k, v);
-                    }
+                if then_v != else_v
+                    && let Some(v) = merge_vals(cond, k, then_v, else_v, ctx) {
+                    merged.insert(*k, v);
                 }
             } else {
                 merged.insert(*k, then_v.clone());
@@ -400,26 +377,6 @@ fn merge_vals<'a>(cond: &BvExpr, key: &Name, then_val: &Val, else_val: &Val, ctx
     );
 }
 
-fn env_diff_details(a: &Env, b: &Env, ctx: &Ctx) -> Vec<String> {
-    let mut diffs = vec![];
-    for (k, va) in a.iter() {
-        match b.get(k) {
-            Some(vb) => {
-                if va != vb {
-                    diffs.push(format!("{}: {:?} vs {:?}", ctx.decode_name(*k), va, vb));
-                }
-            }
-            None => diffs.push(format!("{}(missing): {:?}", ctx.decode_name(*k), va)),
-        }
-    }
-    for (k, vb) in b.iter() {
-        if !a.contains_key(k) {
-            diffs.push(format!("{}(extra): {:?}", ctx.decode_name(*k), vb));
-        }
-    }
-    diffs
-}
-
 #[derive(Clone)]
 struct BranchSnapshot {
     cond: BvExpr,
@@ -429,6 +386,7 @@ struct BranchSnapshot {
 
 type Env = im::HashMap<Name, Val>;
 
+#[allow(dead_code)]
 fn print_dot(tree: &ExecTree, ctx: &Ctx) {
     struct DotState {
         counter: usize,
@@ -869,6 +827,7 @@ fn try_builtin(fn_name: Name, arg_vals: &[Val], env: &mut Env, ctx: &Ctx) -> Opt
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute<'ir>(
     mut body: &'ir [Instr<Name, B64>],
     mut pc: usize,
@@ -1425,18 +1384,5 @@ fn timed_out(tree: &ExecTree) -> bool {
         ExecTree::Leaf(_) | ExecTree::Converged { .. } => false,
         ExecTree::Branch(_, _, t, e) => timed_out(t) || timed_out(e),
         ExecTree::TimedOut => true,
-    }
-}
-
-fn print_convergence_stats(tree: &ExecTree) {
-    match tree {
-        ExecTree::Converged { .. } => {
-            eprintln!("  CONVERGED");
-        }
-        ExecTree::Branch(_, _, t, e) => {
-            print_convergence_stats(t);
-            print_convergence_stats(e);
-        }
-        _ => {}
     }
 }
