@@ -605,6 +605,8 @@ pub enum IntExpr {
     Binop(IntBinop, Rc<IntExpr>, Rc<IntExpr>),
     Floor(Rc<RealExpr>),
     Ceil(Rc<RealExpr>),
+    /// Condition is a width-1 bitvector.
+    Ite(Rc<BvExpr>, Rc<IntExpr>, Rc<IntExpr>),
 }
 
 impl PartialEq for IntExpr {
@@ -619,6 +621,9 @@ impl PartialEq for IntExpr {
             }
             (IntExpr::Floor(a), IntExpr::Floor(b)) => rc_eq(a, b),
             (IntExpr::Ceil(a), IntExpr::Ceil(b)) => rc_eq(a, b),
+            (IntExpr::Ite(ac, at, ae), IntExpr::Ite(bc, bt, be)) => {
+                rc_eq(ac, bc) && rc_eq(at, bt) && rc_eq(ae, be)
+            }
             _ => false,
         }
     }
@@ -698,6 +703,8 @@ pub enum RealExpr {
     Unop(RealUnop, Rc<RealExpr>),
     Binop(RealBinop, Rc<RealExpr>, Rc<RealExpr>),
     Pow(Rc<RealExpr>, Rc<IntExpr>),
+    /// Condition is a width-1 bitvector.
+    Ite(Rc<BvExpr>, Rc<RealExpr>, Rc<RealExpr>),
 }
 
 impl PartialEq for RealExpr {
@@ -710,6 +717,9 @@ impl PartialEq for RealExpr {
                 ao == bo && rc_eq(al, bl) && rc_eq(ar, br)
             }
             (RealExpr::Pow(ab, ae), RealExpr::Pow(bb, be)) => rc_eq(ab, bb) && rc_eq(ae, be),
+            (RealExpr::Ite(ac, at, ae), RealExpr::Ite(bc, bt, be)) => {
+                rc_eq(ac, bc) && rc_eq(at, bt) && rc_eq(ae, be)
+            }
             _ => false,
         }
     }
