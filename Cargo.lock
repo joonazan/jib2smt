@@ -380,7 +380,6 @@ version = "0.1.0"
 dependencies = [
  "im",
  "isla-lib",
- "petgraph 0.5.1",
  "rug",
  "toml 1.1.0+spec-1.1.0",
 ]
