@@ -226,8 +226,9 @@ fn resolve_one_merge<'ir>(
             stack,
         } => {
             if let Some(snap) = convergence.get(target).cloned() {
-                let merged_locals = merge_envs(&snap.cond, &snap.locals, locals, ctx);
-                let merged_globals = merge_envs(&snap.cond, &snap.globals, globals, ctx);
+                let cond = Rc::new(snap.cond);
+                let merged_locals = merge_envs(cond.clone(), &snap.locals, locals, ctx);
+                let merged_globals = merge_envs(cond, &snap.globals, globals, ctx);
                 convergence.clear();
                 return Some(execute(
                     body,
@@ -303,13 +304,9 @@ impl LoopState {
         {
             self.counts[loop_id] += 1;
         }
-        for (loop_id, count) in self.counts.iter_mut().enumerate() {
-            if *count > 0 {
-                let in_loop_before = self.analysis.loops_at(jump_pc).contains(&loop_id);
-                let in_loop_after = self.analysis.loops_at(new_pc).contains(&loop_id);
-                if in_loop_before && !in_loop_after {
-                    *count = 0;
-                }
+        for (count, in_loop) in self.counts.iter_mut().zip(self.analysis.loops_at(new_pc)) {
+            if !in_loop {
+                *count = 0;
             }
         }
     }
@@ -323,17 +320,17 @@ fn code_loc(body: &[Instr<Name, B64>], pc: usize, loop_state: &LoopState) -> Cod
     }
 }
 
-fn merge_envs<'a>(cond: &BvExpr, then_env: &Env, else_env: &Env, ctx: &Ctx<'a>) -> Env {
+fn merge_envs<'a>(cond: Rc<BvExpr>, then_env: &Env, else_env: &Env, ctx: &Ctx<'a>) -> Env {
     then_env.clone().union_with(else_env.clone(), |a, b| {
         if a == b {
             a
         } else {
-            merge_vals(cond, &a, &b, ctx).unwrap_or(Val::Uninitialized)
+            merge_vals(&cond, &a, &b, ctx).unwrap_or(Val::Uninitialized)
         }
     })
 }
 
-fn merge_vals<'a>(cond: &BvExpr, then_val: &Val, else_val: &Val, ctx: &Ctx<'a>) -> Option<Val> {
+fn merge_vals<'a>(cond: &Rc<BvExpr>, then_val: &Val, else_val: &Val, ctx: &Ctx<'a>) -> Option<Val> {
     if let (Some(a), Some(b)) = (to_bv(then_val.clone()), to_bv(else_val.clone())) {
         if a.width() != b.width() {
             // Width mismatch: one branch assigned this variable at a different width than the
@@ -342,30 +339,26 @@ fn merge_vals<'a>(cond: &BvExpr, then_val: &Val, else_val: &Val, ctx: &Ctx<'a>) 
             // so reading it will panic.
             return None;
         }
-        return Some(sym_bv(BvExpr::ite(cond.clone(), a, b)));
+        return Some(sym_bv(BvExpr::Ite(cond.clone(), Rc::new(a), Rc::new(b))));
     }
     if let (Some(a), Some(b)) = (to_int_expr(then_val.clone()), to_int_expr(else_val.clone())) {
-        return Some(sym_int(IntExpr::Ite(
-            Rc::new(cond.clone()),
-            Rc::new(a),
-            Rc::new(b),
-        )));
+        return Some(sym_int(IntExpr::Ite(cond.clone(), Rc::new(a), Rc::new(b))));
     }
     if let (Some(a), Some(b)) = (
         to_real_expr(then_val.clone()),
         to_real_expr(else_val.clone()),
     ) {
         return Some(sym_real(RealExpr::Ite(
-            Rc::new(cond.clone()),
+            cond.clone(),
             Rc::new(a),
             Rc::new(b),
         )));
     }
     match (then_val, else_val) {
-        (Val::Enum(a), Val::Enum(b)) => Some(sym_bv(BvExpr::ite(
+        (Val::Enum(a), Val::Enum(b)) => Some(sym_bv(BvExpr::Ite(
             cond.clone(),
-            ctx.enum_to_bv(*a),
-            ctx.enum_to_bv(*b),
+            Rc::new(ctx.enum_to_bv(*a)),
+            Rc::new(ctx.enum_to_bv(*b)),
         ))),
         (Val::Struct(then_fields), Val::Struct(else_fields)) => {
             let mut merged = else_fields.clone();
@@ -385,17 +378,17 @@ fn merge_vals<'a>(cond: &BvExpr, then_val: &Val, else_val: &Val, ctx: &Ctx<'a>) 
             Some(Val::Struct(merged))
         }
         (Val::Uninitialized, _) | (_, Val::Uninitialized) => None,
-        _ => panic!(
-            "merge_vals: can't merge {} and {}",
-            match then_val {
+        _ => {
+            let fmt = |v: &Val| match v {
                 Val::Enum(n) => format!("Enum({})", ctx.decode_name(*n)),
                 v => format!("{:?}", v),
-            },
-            match else_val {
-                Val::Enum(n) => format!("Enum({})", ctx.decode_name(*n)),
-                v => format!("{:?}", v),
-            },
-        ),
+            };
+            panic!(
+                "merge_vals: can't merge {} and {}",
+                fmt(then_val),
+                fmt(else_val)
+            );
+        }
     }
 }
 
@@ -820,162 +813,156 @@ fn execute<'ir>(
     mut loop_state: LoopState,
 ) -> ExecTree<'ir> {
     loop {
-        if pc >= body.len() {
-            if let Some(frame) = stack.pop() {
-                let ret = locals.get(&RETURN).cloned().unwrap_or(Val::Unit);
-                locals = frame.saved_locals;
-                assign(&frame.return_loc, ret, &mut locals, &mut globals);
-                body = frame.body;
-                pc = frame.pc;
-                loop_state = frame.saved_loop_state;
-                continue;
+        loop {
+            if pc >= body.len() {
+                break;
             }
-            return ExecTree::Leaf(globals);
-        }
-        match &body[pc] {
-            Instr::Decl(id, ty, _) => {
-                locals.insert(*id, default_val(ty, ctx.type_info));
-                pc += 1;
-            }
-            Instr::Init(id, _, exp, _) => {
-                let v = eval_exp(exp, &locals, &globals, ctx);
-                locals.insert(*id, v);
-                pc += 1;
-            }
-            Instr::Copy(loc, exp, _) => {
-                let v = eval_exp(exp, &locals, &globals, ctx);
-                assign(loc, v, &mut locals, &mut globals);
-                pc += 1;
-            }
-            Instr::Jump(cond, target, _) => {
-                let cond_val = eval_exp(cond, &locals, &globals, ctx);
-                match cond_val.is_true() {
-                    Some(true) => {
-                        loop_state.on_jump(pc, *target);
-                        pc = *target;
-                    }
-                    Some(false) => {
-                        loop_state.on_jump(pc, pc + 1);
-                        pc += 1;
-                    }
-                    None => {
-                        if Instant::now() > ctx.deadline {
-                            return ExecTree::TimedOut;
+            match &body[pc] {
+                Instr::Decl(id, ty, _) => {
+                    locals.insert(*id, default_val(ty, ctx.type_info));
+                    pc += 1;
+                }
+                Instr::Init(id, _, exp, _) => {
+                    let v = eval_exp(exp, &locals, &globals, ctx);
+                    locals.insert(*id, v);
+                    pc += 1;
+                }
+                Instr::Copy(loc, exp, _) => {
+                    let v = eval_exp(exp, &locals, &globals, ctx);
+                    assign(loc, v, &mut locals, &mut globals);
+                    pc += 1;
+                }
+                Instr::Jump(cond, target, _) => {
+                    let cond_val = eval_exp(cond, &locals, &globals, ctx);
+                    match cond_val.is_true() {
+                        Some(true) => {
+                            loop_state.on_jump(pc, *target);
+                            pc = *target;
                         }
+                        Some(false) => {
+                            loop_state.on_jump(pc, pc + 1);
+                            pc += 1;
+                        }
+                        None => {
+                            if Instant::now() > ctx.deadline {
+                                return ExecTree::TimedOut;
+                            }
 
-                        let return_stack: Vec<CodeLoc> = stack
-                            .iter()
-                            .map(|f| code_loc(f.body, f.pc, &f.saved_loop_state))
-                            .collect();
-                        let bp_id = BranchPointId {
-                            loc: code_loc(body, pc, &loop_state),
-                            return_stack,
-                        };
+                            let return_stack: Vec<CodeLoc> = stack
+                                .iter()
+                                .map(|f| code_loc(f.body, f.pc, &f.saved_loop_state))
+                                .collect();
+                            let bp_id = BranchPointId {
+                                loc: code_loc(body, pc, &loop_state),
+                                return_stack,
+                            };
 
-                        if convergence.contains_key(&bp_id) {
-                            return ExecTree::Converged {
-                                target: bp_id,
+                            if convergence.contains_key(&bp_id) {
+                                return ExecTree::Converged {
+                                    target: bp_id,
+                                    body,
+                                    pc,
+                                    locals,
+                                    globals,
+                                    stack,
+                                };
+                            }
+
+                            let cond_expr = to_bv(cond_val.clone()).unwrap_or_else(|| {
+                                panic!("non-bitvector branch in {:?}: {:?}", body[pc], cond_val)
+                            });
+
+                            let snapshot = BranchSnapshot {
+                                cond: cond_expr.clone(),
+                                locals: locals.clone(),
+                                globals: globals.clone(),
+                            };
+
+                            let mut then_loop_state = loop_state.clone();
+                            then_loop_state.on_jump(pc, *target);
+                            let then_tree = execute(
                                 body,
-                                pc,
+                                *target,
+                                locals.clone(),
+                                globals.clone(),
+                                stack.clone(),
+                                ctx,
+                                convergence,
+                                then_loop_state,
+                            );
+
+                            let mut else_loop_state = loop_state;
+                            else_loop_state.on_jump(pc, pc + 1);
+                            let else_tree = execute(
+                                body,
+                                pc + 1,
                                 locals,
                                 globals,
                                 stack,
-                            };
+                                ctx,
+                                convergence,
+                                else_loop_state,
+                            );
+
+                            convergence.insert(bp_id.clone(), snapshot);
+
+                            return ExecTree::Branch(
+                                bp_id,
+                                cond_expr,
+                                Rc::new(then_tree),
+                                Rc::new(else_tree),
+                            );
                         }
-
-                        let cond_expr = to_bv(cond_val.clone()).unwrap_or_else(|| {
-                            panic!("non-bitvector branch in {:?}: {:?}", body[pc], cond_val)
+                    }
+                }
+                Instr::Goto(target) => {
+                    loop_state.on_jump(pc, *target);
+                    pc = *target;
+                }
+                Instr::Call(loc, _, name, args, _) => {
+                    let arg_vals: Vec<Val> = args
+                        .iter()
+                        .map(|a| eval_exp(a, &locals, &globals, ctx))
+                        .collect();
+                    if let Some(ret) = try_builtin(*name, &arg_vals, &mut globals, ctx) {
+                        assign(loc, ret, &mut locals, &mut globals);
+                        pc += 1;
+                    } else {
+                        let (params, callee_body) = ctx.functions.get(name).unwrap_or_else(|| {
+                            panic!("unknown function: {}", ctx.decode_name(*name))
                         });
-
-                        let snapshot = BranchSnapshot {
-                            cond: cond_expr.clone(),
-                            locals: locals.clone(),
-                            globals: globals.clone(),
-                        };
-
-                        let mut then_loop_state = loop_state.clone();
-                        then_loop_state.on_jump(pc, *target);
-                        let then_tree = execute(
+                        stack.push(Frame {
                             body,
-                            *target,
-                            locals.clone(),
-                            globals.clone(),
-                            stack.clone(),
-                            ctx,
-                            convergence,
-                            then_loop_state,
-                        );
-
-                        let mut else_loop_state = loop_state;
-                        else_loop_state.on_jump(pc, pc + 1);
-                        let else_tree = execute(
-                            body,
-                            pc + 1,
-                            locals,
-                            globals,
-                            stack,
-                            ctx,
-                            convergence,
-                            else_loop_state,
-                        );
-
-                        convergence.insert(bp_id.clone(), snapshot);
-
-                        return ExecTree::Branch(
-                            bp_id,
-                            cond_expr,
-                            Rc::new(then_tree),
-                            Rc::new(else_tree),
-                        );
+                            pc: pc + 1,
+                            return_loc: loc.clone(),
+                            saved_locals: locals,
+                            saved_loop_state: loop_state,
+                        });
+                        locals = Env::new();
+                        for (param, val) in params.iter().zip(arg_vals) {
+                            locals.insert(*param, val);
+                        }
+                        loop_state = LoopState::new(ctx.loop_analysis(callee_body));
+                        body = callee_body;
+                        pc = 0;
                     }
                 }
-            }
-            Instr::Goto(target) => {
-                loop_state.on_jump(pc, *target);
-                pc = *target;
-            }
-            Instr::Call(loc, _, name, args, _) => {
-                let arg_vals: Vec<Val> = args
-                    .iter()
-                    .map(|a| eval_exp(a, &locals, &globals, ctx))
-                    .collect();
-                if let Some(ret) = try_builtin(*name, &arg_vals, &mut globals, ctx) {
-                    assign(loc, ret, &mut locals, &mut globals);
-                    pc += 1;
-                } else {
-                    let (params, callee_body) = ctx
-                        .functions
-                        .get(name)
-                        .unwrap_or_else(|| panic!("unknown function: {}", ctx.decode_name(*name)));
-                    stack.push(Frame {
-                        body,
-                        pc: pc + 1,
-                        return_loc: loc.clone(),
-                        saved_locals: locals,
-                        saved_loop_state: loop_state,
-                    });
-                    locals = Env::new();
-                    for (param, val) in params.iter().zip(arg_vals) {
-                        locals.insert(*param, val);
-                    }
-                    loop_state = LoopState::new(ctx.loop_analysis(callee_body));
-                    body = callee_body;
-                    pc = 0;
+                Instr::End | Instr::Arbitrary | Instr::Exit(_, _) => {
+                    break;
                 }
+                instr => panic!("unhandled instruction: {:?}", instr),
             }
-            Instr::End | Instr::Arbitrary | Instr::Exit(_, _) => {
-                if let Some(frame) = stack.pop() {
-                    let ret = locals.get(&RETURN).cloned().unwrap_or(Val::Unit);
-                    locals = frame.saved_locals;
-                    assign(&frame.return_loc, ret, &mut locals, &mut globals);
-                    body = frame.body;
-                    pc = frame.pc;
-                    loop_state = frame.saved_loop_state;
-                } else {
-                    return ExecTree::Leaf(globals);
-                }
-            }
-            instr => panic!("unhandled instruction: {:?}", instr),
+        }
+
+        if let Some(frame) = stack.pop() {
+            let ret = locals.get(&RETURN).cloned().unwrap_or(Val::Unit);
+            locals = frame.saved_locals;
+            assign(&frame.return_loc, ret, &mut locals, &mut globals);
+            body = frame.body;
+            pc = frame.pc;
+            loop_state = frame.saved_loop_state;
+        } else {
+            return ExecTree::Leaf(globals);
         }
     }
 }
@@ -987,6 +974,14 @@ fn assign(loc: &Loc<Name>, val: Val, locals: &mut Env, globals: &mut Env) {
                 globals.insert(*id, val);
             } else {
                 locals.insert(*id, val);
+            }
+        }
+        Loc::Addr(inner) => {
+            let id = inner.id();
+            if globals.contains_key(&id) {
+                globals.insert(id, val);
+            } else {
+                locals.insert(id, val);
             }
         }
         Loc::Field(inner, field) => {
@@ -1002,16 +997,10 @@ fn assign(loc: &Loc<Name>, val: Val, locals: &mut Env, globals: &mut Env) {
                 .unwrap_or(Val::Struct(HashMap::new()));
             if let Val::Struct(ref mut fields) = base {
                 fields.insert(*field, val);
+            } else {
+                panic!("assign: can't assign to non-struct field: {:?}", base);
             }
             store.insert(base_id, base);
-        }
-        Loc::Addr(inner) => {
-            let id = inner.id();
-            if globals.contains_key(&id) {
-                globals.insert(id, val);
-            } else {
-                locals.insert(id, val);
-            }
         }
     }
 }
@@ -1103,7 +1092,7 @@ fn eval_op(op: Op, mut args: Vec<Val>, ctx: &Ctx) -> Val {
     let bool_val = |b: bool| -> Val { Val::Bits(Bv::from_bool(b)) };
 
     match op {
-        Op::Not => {
+        Op::Not | Op::Bvnot => {
             let a = arg1!();
             match a {
                 Val::Bits(bv) => Val::Bits(bv.not()),
@@ -1111,14 +1100,14 @@ fn eval_op(op: Op, mut args: Vec<Val>, ctx: &Ctx) -> Val {
                 v => panic!("Op::Not on non-bitvector: {:?}", v),
             }
         }
-        Op::And => {
+        Op::And | Op::Bvand => {
             let (a, b) = arg2!();
             match (a, b) {
                 (Val::Bits(x), Val::Bits(y)) => Val::Bits(x.and(&y)),
                 (a, b) => sym_bv_binop(BvOp::And, a, b),
             }
         }
-        Op::Or => {
+        Op::Or | Op::Bvor => {
             let (a, b) = arg2!();
             match (a, b) {
                 (Val::Bits(x), Val::Bits(y)) => Val::Bits(x.or(&y)),
@@ -1218,33 +1207,11 @@ fn eval_op(op: Op, mut args: Vec<Val>, ctx: &Ctx) -> Val {
                 },
             }
         }
-        Op::Bvnot => {
-            let a = arg1!();
-            match a {
-                Val::Bits(bv) => Val::Bits(bv.not()),
-                Val::SymBv(e) => sym_bv(BvExpr::op(BvOp::Not, vec![e])),
-                a => panic!("Op::Bvnot on non-bitvector: {:?}", a),
-            }
-        }
-        Op::Bvor => {
-            let (a, b) = arg2!();
-            match (a, b) {
-                (Val::Bits(x), Val::Bits(y)) => Val::Bits(x.or(&y)),
-                (a, b) => sym_bv_binop(BvOp::Or, a, b),
-            }
-        }
         Op::Bvxor => {
             let (a, b) = arg2!();
             match (a, b) {
                 (Val::Bits(x), Val::Bits(y)) => Val::Bits(x.xor(&y)),
                 (a, b) => sym_bv_binop(BvOp::Xor, a, b),
-            }
-        }
-        Op::Bvand => {
-            let (a, b) = arg2!();
-            match (a, b) {
-                (Val::Bits(x), Val::Bits(y)) => Val::Bits(x.and(&y)),
-                (a, b) => sym_bv_binop(BvOp::And, a, b),
             }
         }
         Op::Bvadd => {

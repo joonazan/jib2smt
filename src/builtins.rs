@@ -77,11 +77,27 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
         }
         "max_int" => {
             let (a, b) = arg2!();
-            Some(int_val(a.as_int()?.max(b.as_int()?).clone()))
+            int_arith_or_sym(
+                a,
+                b,
+                |x, y| x.clone().max(y.clone()),
+                |a, b| {
+                    let cond = Rc::new(BvExpr::int_cmp(CmpOp::IntGteq, a.clone(), b.clone()));
+                    IntExpr::Ite(cond, Rc::new(a), Rc::new(b))
+                },
+            )
         }
         "min_int" => {
             let (a, b) = arg2!();
-            Some(int_val(a.as_int()?.min(b.as_int()?).clone()))
+            int_arith_or_sym(
+                a,
+                b,
+                |x, y| x.clone().min(y.clone()),
+                |a, b| {
+                    let cond = Rc::new(BvExpr::int_cmp(CmpOp::IntLteq, a.clone(), b.clone()));
+                    IntExpr::Ite(cond, Rc::new(a), Rc::new(b))
+                },
+            )
         }
 
         "add_int" => {
@@ -114,7 +130,7 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
         "tmod_int" | "emod_int" => {
             let (a, b) = arg2!();
             match (a.as_int(), b.as_int()) {
-                (Some(x), Some(d)) if !d.is_zero() => Some(int_val(BigInt::from(x % d))),
+                (Some(x), Some(d)) => Some(int_val(BigInt::from(x % d))),
                 _ => {
                     let ea = to_int_expr(a).unwrap();
                     let eb = to_int_expr(b).unwrap();

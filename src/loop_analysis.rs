@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, HashMap};
 pub struct LoopAnalysis {
     /// Maps the PC of a back-edge Jump/Goto to (loop ID, header PC).
     pub back_edge_loop: HashMap<usize, (usize, usize)>,
-    /// Keys are block-start PCs (all blocks). Value is the loop IDs whose body contains that block.
-    pc_loops: BTreeMap<usize, Vec<usize>>,
+    /// Keys are block-start PCs (all blocks). Value is a bitmask indexed by loop ID.
+    block_loops: BTreeMap<usize, Vec<bool>>,
     pub n_loops: usize,
 }
 
@@ -17,7 +17,7 @@ impl LoopAnalysis {
         if body.is_empty() {
             return Self {
                 back_edge_loop: HashMap::new(),
-                pc_loops: BTreeMap::new(),
+                block_loops: BTreeMap::new(),
                 n_loops: 0,
             };
         }
@@ -28,54 +28,59 @@ impl LoopAnalysis {
         let preds = build_preds(n, &succs);
         let back_edges = find_back_edges(n, &succs);
 
-        // Group back edges by header and union their natural loop bodies.
-        let mut loops_by_header: HashMap<usize, (Vec<usize>, Vec<bool>)> = HashMap::new();
-        for (src, header) in back_edges {
-            let (srcs, in_loop) = loops_by_header
+        let mut loop_blocks_by_header: HashMap<usize, Vec<bool>> = HashMap::new();
+        for &(src, header) in &back_edges {
+            let blocks = natural_loop(src, header, &preds);
+            loop_blocks_by_header
                 .entry(header)
-                .or_insert_with(|| (vec![], vec![false; n]));
-            srcs.push(src);
-            for b in natural_loop(src, header, &preds) {
-                in_loop[b] = true;
-            }
+                .and_modify(|existing| {
+                    for (dst, src) in existing.iter_mut().zip(&blocks) {
+                        *dst |= src;
+                    }
+                })
+                .or_insert(blocks);
         }
 
-        let loops: Vec<(usize, Vec<usize>, Vec<bool>)> = loops_by_header
-            .into_iter()
-            .map(|(header, (srcs, in_loop))| (header, srcs, in_loop))
+        let loops: Vec<(usize, Vec<bool>)> = loop_blocks_by_header.into_iter().collect();
+        let header_to_loop_id: HashMap<usize, usize> = loops
+            .iter()
+            .enumerate()
+            .map(|(id, &(header, _))| (header, id))
             .collect();
 
-        let mut back_edge_loop = HashMap::new();
-        let mut pc_loops: BTreeMap<usize, Vec<usize>> =
-            starts.iter().map(|&s| (s, vec![])).collect();
+        let back_edge_loop = back_edges
+            .iter()
+            .map(|&(src, header)| {
+                (
+                    block_end(src, &starts, body.len()),
+                    (header_to_loop_id[&header], starts[header]),
+                )
+            })
+            .collect();
 
-        for (loop_id, (header_block, back_edge_srcs, in_loop)) in loops.iter().enumerate() {
-            let header_pc = starts[*header_block];
-            for &src in back_edge_srcs {
-                let src_end = block_end(src, &starts, body.len());
-                back_edge_loop.insert(src_end, (loop_id, header_pc));
-            }
+        let n_loops = loops.len();
+        let mut block_loops: BTreeMap<usize, Vec<bool>> =
+            starts.iter().map(|&s| (s, vec![false; n_loops])).collect();
+        for (loop_id, (_, in_loop)) in loops.iter().enumerate() {
             for (block, &member) in in_loop.iter().enumerate() {
                 if member {
-                    pc_loops.get_mut(&starts[block]).unwrap().push(loop_id);
+                    block_loops.get_mut(&starts[block]).unwrap()[loop_id] = true;
                 }
             }
         }
-
-        let n_loops = loops.len();
         Self {
             back_edge_loop,
-            pc_loops,
+            block_loops,
             n_loops,
         }
     }
 
-    /// Returns the loop IDs of all loops whose body contains `pc`.
-    pub fn loops_at(&self, pc: usize) -> &[usize] {
-        self.pc_loops
+    /// Returns a bitmask indexed by loop ID; true means `pc` is inside that loop.
+    pub fn loops_at(&self, pc: usize) -> &[bool] {
+        self.block_loops
             .range(..=pc)
             .next_back()
-            .map(|(_, ids)| ids.as_slice())
+            .map(|(_, mask)| mask.as_slice())
             .unwrap_or(&[])
     }
 
@@ -189,7 +194,7 @@ fn find_back_edges(n: usize, succs: &[Vec<usize>]) -> Vec<(usize, usize)> {
 
 /// All blocks in the natural loop of back edge (src -> header).
 /// Uses reverse reachability from src, stopping at (but including) header.
-fn natural_loop(src: usize, header: usize, preds: &[Vec<usize>]) -> Vec<usize> {
+fn natural_loop(src: usize, header: usize, preds: &[Vec<usize>]) -> Vec<bool> {
     let mut in_loop = vec![false; preds.len()];
     in_loop[header] = true;
     in_loop[src] = true;
@@ -203,9 +208,4 @@ fn natural_loop(src: usize, header: usize, preds: &[Vec<usize>]) -> Vec<usize> {
         }
     }
     in_loop
-        .iter()
-        .enumerate()
-        .filter(|&(_, &m)| m)
-        .map(|(i, _)| i)
-        .collect()
 }

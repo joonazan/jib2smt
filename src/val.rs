@@ -90,8 +90,16 @@ impl Bv {
     }
 
     pub fn zero_extend(&self, new_width: u32) -> Self {
-        assert!(new_width >= self.width, "zero_extend: new_width {} < current width {}", new_width, self.width);
-        Bv { data: self.data.clone(), width: new_width }
+        assert!(
+            new_width >= self.width,
+            "zero_extend: new_width {} < current width {}",
+            new_width,
+            self.width
+        );
+        Bv {
+            data: self.data.clone(),
+            width: new_width,
+        }
     }
 
     pub fn lower_u64(&self) -> u64 {
@@ -204,7 +212,10 @@ impl Bv {
     }
 
     pub fn get_slice_int(len: u32, int_val: &BigInt, start: u32) -> Self {
-        let mut result = Bv { width: len, data: int_val.clone() >> start };
+        let mut result = Bv {
+            width: len,
+            data: int_val.clone() >> start,
+        };
         result.mask_top();
         result
     }
@@ -452,28 +463,26 @@ impl BvExpr {
     pub fn op(op: BvOp, args: Vec<BvExpr>) -> BvExpr {
         // Fold Not(Lit) and binop(Lit, Lit) concretely
         if args.len() == 1
-            && let BvExpr::Lit(x) = &args[0] {
-                return match op {
-                    BvOp::Not => BvExpr::Lit(x.not()),
-                    _ => BvExpr::Op(op, args.into()),
-                };
-            }
+            && let BvExpr::Lit(x) = &args[0]
+        {
+            return match op {
+                BvOp::Not => BvExpr::Lit(x.not()),
+                _ => BvExpr::Op(op, args.into()),
+            };
+        }
         if args.len() == 2
-            && let (BvExpr::Lit(x), BvExpr::Lit(y)) = (&args[0], &args[1]) {
-                return BvExpr::Lit(match op {
-                    BvOp::And => x.and(y),
-                    BvOp::Or => x.or(y),
-                    BvOp::Xor => x.xor(y),
-                    BvOp::Add => x.add(y),
-                    BvOp::Sub => x.sub(y),
-                    _ => return BvExpr::Op(op, args.into()),
-                });
-            }
+            && let (BvExpr::Lit(x), BvExpr::Lit(y)) = (&args[0], &args[1])
+        {
+            return BvExpr::Lit(match op {
+                BvOp::And => x.and(y),
+                BvOp::Or => x.or(y),
+                BvOp::Xor => x.xor(y),
+                BvOp::Add => x.add(y),
+                BvOp::Sub => x.sub(y),
+                _ => return BvExpr::Op(op, args.into()),
+            });
+        }
         BvExpr::Op(op, args.into())
-    }
-
-    pub fn ite(cond: BvExpr, then_: BvExpr, else_: BvExpr) -> BvExpr {
-        BvExpr::Ite(Rc::new(cond), Rc::new(then_), Rc::new(else_))
     }
 
     pub fn cmp(op: CmpOp, a: BvExpr, b: BvExpr) -> BvExpr {
