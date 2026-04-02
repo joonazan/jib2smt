@@ -969,3 +969,69 @@ where
         }
     }
 }
+
+/// Compute RecipSqrtEstimate for the non-increased-precision path.
+fn recip_sqrt_estimate(a_in: i64) -> i64 {
+    let a = if a_in < 256 {
+        a_in * 2 + 1
+    } else {
+        let even = (a_in >> 1) << 1;
+        (even + 1) * 2
+    };
+    let bound: i64 = 1 << 28;
+    let mut b: i64 = 512;
+    while a * (b + 1) * (b + 1) < bound {
+        b += 1;
+    }
+    (b + 1) / 2
+}
+
+/// Intercept known Sail functions that contain loops we can't symbolically unroll.
+/// Returns Some(result) if the function is handled, None to fall through to normal execution.
+pub fn try_sail_builtin(name: &str, args: &[Val]) -> Option<Val> {
+    match name {
+        // FPRSqrtEstimate(operand: bv, fpcr: FPCRType) -> bv
+        // Contains a subnormal-normalization loop that iterates up to 52 times,
+        // which causes excessive branching for symbolic operands. Return a fresh
+        // symbolic variable of the correct output width instead.
+        "FPRSqrtEstimate" => {
+            let operand = to_bv(args[0].clone())?;
+            let width = operand.width();
+            Some(Val::SymBv(BvExpr::Apply("FPRSqrtEstimate".to_string(), Rc::new(operand), width)))
+        }
+        // RecipSqrtEstimate(a_in: int, increasedprecision: bool) -> int
+        // The non-increased-precision path has a loop: b starts at 512,
+        // increments while a*(b+1)^2 < 2^28, then returns (b+1)/2.
+        // We compute this directly as integer sqrt.
+        "RecipSqrtEstimate" => {
+            let a_in = &args[0];
+            let increased = &args[1];
+            if increased.is_true() != Some(false) {
+                return None;
+            }
+            if let Some(a_in) = a_in.as_int() {
+                Some(Val::Int(BigInt::from(recip_sqrt_estimate(a_in.to_i64().unwrap()))))
+            } else {
+                // a_in is symbolic — build result as concrete function of the int expression
+                let a_expr = to_int_expr(a_in.clone())?;
+                // Compute result for all valid a_in in [128, 512) and build ITE chain
+                let mut result = IntExpr::Lit(BigInt::from(0));
+                for a_val in (128..512i64).rev() {
+                    let r = recip_sqrt_estimate(a_val);
+                    let cond = BvExpr::int_cmp(
+                        CmpOp::Eq,
+                        a_expr.clone(),
+                        IntExpr::Lit(BigInt::from(a_val)),
+                    );
+                    result = IntExpr::Ite(
+                        Rc::new(cond),
+                        Rc::new(IntExpr::Lit(BigInt::from(r))),
+                        Rc::new(result),
+                    );
+                }
+                Some(sym_int(result))
+            }
+        }
+        _ => None,
+    }
+}

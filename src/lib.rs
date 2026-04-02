@@ -137,7 +137,7 @@ impl<'ir> Engine<'ir> {
             reg_families,
             read_fns,
             set_fns,
-            deadline: Instant::now(),
+            deadline: Instant::now() + Duration::from_secs(3600),
             loop_cache,
         };
 
@@ -833,7 +833,25 @@ fn execute<'ir>(
                     pc += 1;
                 }
                 Instr::Jump(cond, target, _) => {
+                    if Instant::now() > ctx.deadline {
+                        return ExecTree::TimedOut;
+                    }
+                    if loop_state.counts.iter().any(|&count| count >= 512) {
+                        let fn_name = ctx
+                            .functions
+                            .iter()
+                            .find(|(_, (_, b))| std::ptr::eq(*b as *const _, body as *const _))
+                            .map(|(name, _)| ctx.decode_name(*name))
+                            .unwrap_or_else(|| format!("unknown@{:p}", body.as_ptr()));
+                        let cond_preview = eval_exp(cond, &locals, &globals, ctx);
+                        panic!(
+                            "hit maximum loop iterations in {}, pc={}, cond={:?}, counts={:?}",
+                            fn_name, pc, cond_preview, loop_state.counts
+                        );
+                    }
+
                     let cond_val = eval_exp(cond, &locals, &globals, ctx);
+
                     match cond_val.is_true() {
                         Some(true) => {
                             loop_state.on_jump(pc, *target);
@@ -844,26 +862,6 @@ fn execute<'ir>(
                             pc += 1;
                         }
                         None => {
-                            if Instant::now() > ctx.deadline {
-                                return ExecTree::TimedOut;
-                            }
-
-                            if loop_state
-                                .counts
-                                .iter()
-                                .zip(loop_state.analysis.loops_at(pc))
-                                .any(|(&count, &in_loop)| in_loop && count >= 64)
-                            {
-                                eprintln!("WARNING: hit maximum loop iterations");
-                                // Take whichever direction exits the loop.
-                                let target_in_loop =
-                                    loop_state.analysis.loops_at(*target).iter().any(|&x| x);
-                                let exit = if target_in_loop { pc + 1 } else { *target };
-                                loop_state.on_jump(pc, exit);
-                                pc = exit;
-                                continue;
-                            }
-
                             let return_stack: Vec<CodeLoc> = stack
                                 .iter()
                                 .map(|f| code_loc(f.body, f.pc, &f.saved_loop_state))
@@ -941,6 +939,11 @@ fn execute<'ir>(
                         .map(|a| eval_exp(a, &locals, &globals, ctx))
                         .collect();
                     if let Some(ret) = try_builtin(*name, &arg_vals, &mut globals, ctx) {
+                        assign(loc, ret, &mut locals, &mut globals);
+                        pc += 1;
+                    } else if let Some(ret) =
+                        builtins::try_sail_builtin(&ctx.decode_name(*name), &arg_vals)
+                    {
                         assign(loc, ret, &mut locals, &mut globals);
                         pc += 1;
                     } else {

@@ -287,6 +287,7 @@ impl Val {
     pub fn is_true(&self) -> Option<bool> {
         match self {
             Val::Bits(bv) => Some(!bv.is_zero()),
+            Val::SymBv(e) => bv_is_true(e),
             _ => None,
         }
     }
@@ -350,6 +351,8 @@ pub enum BvExpr {
     IntCmp(CmpOp, Rc<IntExpr>, Rc<IntExpr>),
     /// Real comparison, produces width 1.
     RealCmp(CmpOp, Rc<RealExpr>, Rc<RealExpr>),
+    /// Uninterpreted function applied to a bitvector argument.
+    Apply(String, Rc<BvExpr>, u32),
 }
 
 impl PartialEq for BvExpr {
@@ -373,6 +376,9 @@ impl PartialEq for BvExpr {
             (BvExpr::RealCmp(ao, al, ar), BvExpr::RealCmp(bo, bl, br)) => {
                 ao == bo && rc_eq(al, bl) && rc_eq(ar, br)
             }
+            (BvExpr::Apply(an, aa, aw), BvExpr::Apply(bn, ba, bw)) => {
+                an == bn && aw == bw && rc_eq(aa, ba)
+            }
             _ => false,
         }
     }
@@ -389,6 +395,7 @@ impl BvExpr {
             BvExpr::Ite(_, t, _) => t.width(),
             BvExpr::Int2Bv(w, _) => *w,
             BvExpr::Cmp(_, _, _) | BvExpr::IntCmp(_, _, _) | BvExpr::RealCmp(_, _, _) => 1,
+            BvExpr::Apply(_, _, w) => *w,
         }
     }
 
@@ -718,6 +725,149 @@ pub fn sym_real(e: RealExpr) -> Val {
     match e {
         RealExpr::Lit(r) => Val::Real(r),
         e => Val::SymReal(e),
+    }
+}
+
+/// Try to resolve a symbolic bitvector condition.
+/// Detects patterns like `NOT(real_expr / 2^k >= 2)` or `NOT(real_expr * 2^k < 1)`
+/// where k is large enough that the comparison is determined for any bounded input.
+fn bv_is_true(e: &BvExpr) -> Option<bool> {
+    // Unwrap NOT(cmp) → invert result of inner
+    if let BvExpr::Op(BvOp::Not, args) = e
+        && args.len() == 1
+    {
+        return bv_is_true(&args[0]).map(|b| !b);
+    }
+
+    try_real_halving_loop(e)
+}
+
+/// Detect `RealCmp(op, expr / 2^k, Lit(threshold))` or `* 2^k` patterns.
+fn try_real_halving_loop(e: &BvExpr) -> Option<bool> {
+    let (op, real_expr, lit) = match e {
+        BvExpr::RealCmp(op, a, b) => {
+            if let RealExpr::Lit(r) = &**b {
+                (op, &**a, r)
+            } else if let RealExpr::Lit(r) = &**a {
+                (op, &**b, r)
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+
+    let (depth, is_div, base) = count_real_halving(real_expr);
+    if depth == 0 {
+        return None;
+    }
+
+    let max_bv_width = max_bv_width_in_real(base)? as u64;
+
+    // Conservative bound: after depth halvings/doublings, the value is
+    // shifted by 2^depth. If depth exceeds the bitvector width + 64 bits
+    // of headroom, the comparison is determined.
+    match (is_div, op) {
+        (true, CmpOp::IntGteq) if *lit > 0 => {
+            if depth as u64 > max_bv_width + 64 { return Some(false); }
+        }
+        (true, CmpOp::IntLt) if *lit > 0 => {
+            if depth as u64 > max_bv_width + 64 { return Some(true); }
+        }
+        (false, CmpOp::IntLt) if *lit > 0 => {
+            if depth as u64 > max_bv_width + 64 { return Some(false); }
+        }
+        (false, CmpOp::IntGteq) if *lit > 0 => {
+            if depth as u64 > max_bv_width + 64 { return Some(true); }
+        }
+        _ => {}
+    }
+    None
+}
+
+/// Count how many times the outermost operation is Div(_, Lit(2)) or Mul(_, Lit(2)).
+/// Returns (depth, is_div, inner_expr).
+fn count_real_halving(e: &RealExpr) -> (u32, bool, &RealExpr) {
+    match e {
+        RealExpr::Binop(RealBinop::Div, inner, divisor) if matches!(&**divisor, RealExpr::Lit(r) if *r == 2) => {
+            let (d, is_div, base) = count_real_halving(inner);
+            if d == 0 || is_div {
+                (d + 1, true, base)
+            } else {
+                (1, true, e)
+            }
+        }
+        RealExpr::Binop(RealBinop::Mul, inner, factor) if matches!(&**factor, RealExpr::Lit(r) if *r == 2) => {
+            let (d, is_div, base) = count_real_halving(inner);
+            if d == 0 || !is_div {
+                (d + 1, false, base)
+            } else {
+                (1, false, e)
+            }
+        }
+        _ => (0, false, e),
+    }
+}
+
+/// Find the maximum bitvector width referenced in a RealExpr (via Bv2Nat/Bv2Int/FromInt chains).
+/// Returns None if no bitvector is found.
+fn max_bv_width_in_real(e: &RealExpr) -> Option<u32> {
+    match e {
+        RealExpr::Lit(_) => None,
+        RealExpr::FromInt(i) => max_bv_width_in_int(i),
+        RealExpr::Unop(_, inner) => max_bv_width_in_real(inner),
+        RealExpr::Binop(_, a, b) => {
+            [max_bv_width_in_real(a), max_bv_width_in_real(b)].into_iter().flatten().max()
+        }
+        RealExpr::Pow(base, exp) => {
+            [max_bv_width_in_real(base), max_bv_width_in_int(exp)].into_iter().flatten().max()
+        }
+        RealExpr::Ite(c, t, e) => {
+            [max_bv_width_in_bv(c), max_bv_width_in_real(t), max_bv_width_in_real(e)]
+                .into_iter()
+                .flatten()
+                .max()
+        }
+    }
+}
+
+fn max_bv_width_in_int(e: &IntExpr) -> Option<u32> {
+    match e {
+        IntExpr::Lit(_) => None,
+        IntExpr::Bv2Nat(bv) | IntExpr::Bv2Int(bv) => Some(bv.width()),
+        IntExpr::Unop(_, inner) => max_bv_width_in_int(inner),
+        IntExpr::Binop(_, a, b) => {
+            [max_bv_width_in_int(a), max_bv_width_in_int(b)].into_iter().flatten().max()
+        }
+        IntExpr::Floor(r) | IntExpr::Ceil(r) => max_bv_width_in_real(r),
+        IntExpr::Ite(c, t, e) => {
+            [max_bv_width_in_bv(c), max_bv_width_in_int(t), max_bv_width_in_int(e)]
+                .into_iter()
+                .flatten()
+                .max()
+        }
+    }
+}
+
+fn max_bv_width_in_bv(e: &BvExpr) -> Option<u32> {
+    match e {
+        BvExpr::Var(_, w) => Some(*w),
+        BvExpr::Lit(_) => None,
+        BvExpr::Extract(_, inner) => max_bv_width_in_bv(inner),
+        BvExpr::Concat(parts) => parts.iter().filter_map(max_bv_width_in_bv).max(),
+        BvExpr::Op(_, args) => args.iter().filter_map(max_bv_width_in_bv).max(),
+        BvExpr::Ite(c, t, e) => [c, t, e].iter().filter_map(|x| max_bv_width_in_bv(x)).max(),
+        BvExpr::Int2Bv(_, i) => max_bv_width_in_int(i),
+        BvExpr::Cmp(_, a, b) => {
+            [max_bv_width_in_bv(a), max_bv_width_in_bv(b)].into_iter().flatten().max()
+        }
+        BvExpr::IntCmp(_, a, b) => {
+            [max_bv_width_in_int(a), max_bv_width_in_int(b)].into_iter().flatten().max()
+        }
+        BvExpr::RealCmp(_, a, b) => {
+            [max_bv_width_in_real(a), max_bv_width_in_real(b)].into_iter().flatten().max()
+        }
+        BvExpr::Apply(_, arg, _) => max_bv_width_in_bv(arg),
     }
 }
 
