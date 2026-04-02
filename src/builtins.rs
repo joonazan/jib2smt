@@ -654,19 +654,24 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
             match (a, b) {
                 (Val::Real(x), Val::Int(n)) => {
                     let n: i32 = n.to_i32().unwrap();
-                    let result = if n >= 0 {
-                        let mut r = Rational::from(1);
-                        for _ in 0..n {
-                            r *= &x;
-                        }
-                        r
+                    let (n_abs, invert) = if n >= 0 {
+                        (n as u32, false)
                     } else {
-                        let mut r = Rational::from(1);
-                        for _ in 0..(-n) {
-                            r *= &x;
-                        }
-                        r.recip()
+                        ((-n) as u32, true)
                     };
+                    let mut base = x;
+                    let mut exp = n_abs;
+                    let mut result = Rational::from(1);
+                    while exp > 0 {
+                        if exp & 1 == 1 {
+                            result *= &base;
+                        }
+                        base = Rational::from(&base * &base);
+                        exp >>= 1;
+                    }
+                    if invert {
+                        result.recip_mut();
+                    }
                     Some(Val::Real(result))
                 }
                 (a, b) => {
