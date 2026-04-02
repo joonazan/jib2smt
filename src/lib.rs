@@ -848,6 +848,22 @@ fn execute<'ir>(
                                 return ExecTree::TimedOut;
                             }
 
+                            if loop_state
+                                .counts
+                                .iter()
+                                .zip(loop_state.analysis.loops_at(pc))
+                                .any(|(&count, &in_loop)| in_loop && count >= 64)
+                            {
+                                eprintln!("WARNING: hit maximum loop iterations");
+                                // Take whichever direction exits the loop.
+                                let target_in_loop =
+                                    loop_state.analysis.loops_at(*target).iter().any(|&x| x);
+                                let exit = if target_in_loop { pc + 1 } else { *target };
+                                loop_state.on_jump(pc, exit);
+                                pc = exit;
+                                continue;
+                            }
+
                             let return_stack: Vec<CodeLoc> = stack
                                 .iter()
                                 .map(|f| code_loc(f.body, f.pc, &f.saved_loop_state))
