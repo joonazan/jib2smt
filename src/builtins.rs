@@ -250,7 +250,7 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
             Some(Val::Bits(Bv::zeros(n)))
         }
         "undefined_bool" => Some(Val::Bits(bv_false())),
-        "undefined_int" | "undefined_nat" => Some(int_val(0)),
+        "undefined_int" | "undefined_nat" | "undefined_range" => Some(int_val(0)),
         "undefined_unit" => Some(Val::Unit),
 
         "eq_bits" => {
@@ -501,7 +501,40 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
                 _ => panic!("get_slice_int on non-integer: {:?}", int_val),
             }
         }
-        "set_slice" | "set_slice_int" => panic!("builtin '{}' not implemented", name),
+        "set_slice" => panic!("builtin 'set_slice' not implemented"),
+        // set_slice_int(len, int, n, update) -> int
+        // Writes bitvector `update` into `int` at bit position `n`.
+        // Pure integer arithmetic:
+        //   result = (int >> (n+w)) << (n+w)   -- bits above the window
+        //          + bv2nat(update) << n        -- the update
+        //          + int mod 2^n                -- bits below the window
+        "set_slice_int" => {
+            let _len: u32 = args.remove(0).as_int()?.try_into().unwrap();
+            let int_val = args.remove(0);
+            let n: u32 = args.remove(0).as_int()?.try_into().unwrap();
+            let update = args.remove(0);
+            let update_width = match &update {
+                Val::Bits(b) => b.width(),
+                Val::SymBv(e) => e.width(),
+                _ => panic!("set_slice_int: update is not a bitvector: {:?}", update),
+            };
+            let int_e = to_int_expr(int_val).unwrap();
+            let upd_e = match update {
+                Val::Bits(b) => IntExpr::Lit(b.to_bigint()),
+                Val::SymBv(e) => IntExpr::bv2nat(e),
+                _ => unreachable!(),
+            };
+            let n_plus_w = n + update_width;
+            let above = (int_e.clone() >> IntExpr::Lit(BigInt::from(n_plus_w)))
+                << IntExpr::Lit(BigInt::from(n_plus_w));
+            let middle = upd_e << IntExpr::Lit(BigInt::from(n));
+            let below = IntExpr::Binop(
+                IntBinop::Mod,
+                Rc::new(int_e),
+                Rc::new(IntExpr::Lit(BigInt::from(1) << n)),
+            );
+            Some(sym_int(above + middle + below))
+        }
         "vector_update_subrange" => {
             let base = args.remove(0);
             let hi: u32 = args.remove(0).as_int()?.try_into().unwrap();

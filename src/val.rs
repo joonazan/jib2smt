@@ -58,6 +58,10 @@ impl Bv {
         self.data == 0
     }
 
+    pub fn to_bigint(&self) -> BigInt {
+        self.data.clone()
+    }
+
     pub fn bit(&self, i: u32) -> bool {
         self.data.get_bit(i)
     }
