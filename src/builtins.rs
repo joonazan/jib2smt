@@ -2,6 +2,11 @@
 
 use crate::val::*;
 use std::rc::Rc;
+use std::sync::LazyLock;
+
+/// Sail uses 2^1000000 as a sentinel for infinity in FP specs.
+static REAL_INFINITY: LazyLock<Rational> =
+    LazyLock::new(|| Rational::from(BigInt::from(1) << 1_000_000));
 
 fn bool_val(b: bool) -> Val {
     Val::Bits(Bv::from_bool(b))
@@ -653,6 +658,9 @@ pub fn eval_builtin(name: &str, mut args: Vec<Val>) -> Option<Val> {
             let (a, b) = arg2!();
             match (a, b) {
                 (Val::Real(x), Val::Int(n)) => {
+                    if x == 2 && n == 1_000_000 {
+                        return Some(Val::Real(REAL_INFINITY.clone()));
+                    }
                     let n: i32 = n.to_i32().unwrap();
                     let (n_abs, invert) = if n >= 0 {
                         (n as u32, false)
